@@ -409,6 +409,7 @@ def dashboard():
         k: {"label": v["label"], "code": v["code"]} for k, v in PRESETS.items()
     }
     default_editor_code = html.escape(PRESETS["gpu_telemetry"]["code"])
+    empty_hidden_cls = "hidden" if enriched else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -503,14 +504,14 @@ def dashboard():
         <span id="nodes-badge" class="text-xs font-medium text-slate-500 tabular-nums">0 registered</span>
       </div>
 
-      <div id="providers-grid" class="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <div class="md:col-span-2 bg-white border border-[#E2E8F0] rounded-xl p-8 text-center space-y-2">
-          <div class="text-sm font-semibold text-slate-700">No worker nodes connected yet</div>
-          <p class="text-xs text-slate-500">
-            Run <code class="px-1.5 py-0.5 rounded bg-slate-100 border border-[#E2E8F0] text-slate-800 font-mono">python agent.py</code> on a machine to start reporting telemetry.
-          </p>
-        </div>
+      <div id="empty-providers-card" class="{empty_hidden_cls} bg-white border border-[#E2E8F0] rounded-xl p-8 text-center space-y-2">
+        <div class="text-sm font-semibold text-slate-700">No worker nodes connected yet</div>
+        <p class="text-xs text-slate-500">
+          Run <code class="px-1.5 py-0.5 rounded bg-slate-100 border border-[#E2E8F0] text-slate-800 font-mono">python agent.py</code> on a machine to start reporting telemetry.
+        </p>
       </div>
+
+      <div id="providers-grid" class="grid grid-cols-1 md:grid-cols-2 gap-5"></div>
     </section>
 
     <!-- 4. Compute Runner & Code Workspace -->
@@ -868,34 +869,33 @@ def dashboard():
       card.querySelector(".node-ram-power").textContent = `${{m.ramText}} · ${{m.powerText}}`;
     }}
 
-    function renderProvidersGrid(providers) {{
-      document.getElementById("nodes-badge").textContent = `${{providers.length}} registered`;
+    function renderProviders(providers) {{
+      const list = providers || [];
+      document.getElementById("nodes-badge").textContent = `${{list.length}} registered`;
+      const emptyCard = document.getElementById("empty-providers-card");
       const grid = document.getElementById("providers-grid");
-      if (!providers || providers.length === 0) {{
-        grid.innerHTML = `
-          <div id="empty-providers-card" class="md:col-span-2 bg-white border border-[#E2E8F0] rounded-xl p-8 text-center space-y-2">
-            <div class="text-sm font-semibold text-slate-700">No worker nodes connected yet</div>
-            <p class="text-xs text-slate-500">
-              Run <code class="px-1.5 py-0.5 rounded bg-slate-100 border border-[#E2E8F0] text-slate-800 font-mono">python agent.py</code> on a machine to start reporting telemetry.
-            </p>
-          </div>
-        `;
-        return;
+      const hasProviders = list.length > 0;
+
+      if (emptyCard) {{
+        emptyCard.classList.toggle("hidden", hasProviders);
+        emptyCard.style.display = hasProviders ? "none" : "";
       }}
 
-      const emptyCard = document.getElementById("empty-providers-card");
-      if (emptyCard) emptyCard.remove();
+      if (!hasProviders) {{
+        grid.innerHTML = "";
+        return;
+      }}
 
       const existingMap = new Map();
       Array.from(grid.querySelectorAll(".node-card")).forEach(card => {{
         existingMap.set(card.getAttribute("data-machine-id"), card);
       }});
-      const incomingIds = new Set(providers.map(p => p.machine_id));
+      const incomingIds = new Set(list.map(p => p.machine_id));
       existingMap.forEach((card, id) => {{
         if (!incomingIds.has(id)) card.remove();
       }});
 
-      providers.forEach(p => {{
+      list.forEach(p => {{
         const existing = existingMap.get(p.machine_id);
         if (existing) {{
           updateNodeCardInPlace(existing, p);
@@ -1075,7 +1075,7 @@ def dashboard():
         const data = await res.json();
         const providers = data.providers || [];
         renderClusterOverview(providers);
-        renderProvidersGrid(providers);
+        renderProviders(providers);
         syncTargetDropdown(providers);
         renderExecutions(data.active_jobs || [], data.completed_jobs || []);
         setPollStatus(true);
@@ -1138,7 +1138,7 @@ def dashboard():
 
     // Initial render
     renderClusterOverview(INITIAL_STATE.providers || []);
-    renderProvidersGrid(INITIAL_STATE.providers || []);
+    renderProviders(INITIAL_STATE.providers || []);
     syncTargetDropdown(INITIAL_STATE.providers || []);
     renderExecutions(INITIAL_STATE.active_jobs || [], INITIAL_STATE.completed_jobs || []);
     updateLineCount();
