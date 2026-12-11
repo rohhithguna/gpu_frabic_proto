@@ -1,0 +1,503 @@
+"""
+GPU Fabric Prototype — Worker Agent (agent.py)
+==============================================
+
+Quick Setup for Friends (Windows / macOS / Linux):
+  1. Make sure Python 3.10+ is installed:
+       python --version   (or python3 --version)
+
+  2. Install lightweight worker dependencies:
+       pip install requests psutil
+
+  3. Run the worker against the hosted controller:
+       python agent.py
+
+  Optional overrides (CLI flags or environment variables):
+    --machine-id alice-rtx4090            (or env MACHINE_ID=alice-rtx4090)
+    --controller-url https://...          (or env CONTROLLER_URL=https://...)
+    --exec-timeout 45                     (or env EXEC_TIMEOUT_SECONDS=45)
+    --heartbeat-interval 3                (or env HEARTBEAT_INTERVAL=3)
+
+  By default, MACHINE_ID is auto-generated from your sanitized hostname plus
+  a short MAC + random suffix so multiple friends (even with identical hostnames)
+  never collide on the controller dashboard.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+import psutil
+import requests
+
+DEFAULT_CONTROLLER_URL = "https://gpu-frabic-proto.onrender.com"
+DEFAULT_HEARTBEAT_INTERVAL = 3.0
+DEFAULT_EXEC_TIMEOUT = 45
+MAX_OUTPUT_CHARS = 32_000
+
+_CACHED_CPU_NAME: str | None = None
+_CACHED_MAC_GPU_NAME: str | None = None
+
+
+def sanitize_hostname(hostname: str) -> str:
+    """Return a URL/ID-safe lowercase hostname slug."""
+    slug = re.sub(r"[^a-z0-9-]+", "-", hostname.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    return (slug[:20].strip("-")) or "worker"
+
+
+def generate_machine_id() -> str:
+    """Build a collision-resistant default machine_id from hostname + MAC + random suffix."""
+    host_slug = sanitize_hostname(socket.gethostname())
+    mac_suffix = f"{uuid.getnode() & 0xFFFF:04x}"
+    rand_suffix = uuid.uuid4().hex[:4]
+    return f"{host_slug}-{mac_suffix}-{rand_suffix}"
+
+
+def resolve_machine_id(cli_value: str | None) -> str:
+    """Resolve MACHINE_ID from CLI flag, env var, or dynamic unique default."""
+    candidate = (cli_value if cli_value is not None else os.getenv("MACHINE_ID", "")).strip()
+    if candidate:
+        return candidate
+    return generate_machine_id()
+
+
+def _parse_float(raw: str) -> float | None:
+    """Parse numeric nvidia-smi fields safely, returning None for N/A values."""
+    cleaned = raw.strip().replace("%", "").replace("MiB", "").replace("W", "").strip()
+    if not cleaned or "N/A" in cleaned.upper() or "NOT SUPPORTED" in cleaned.upper():
+        return None
+    try:
+        return round(float(cleaned), 2)
+    except ValueError:
+        return None
+
+
+def get_cpu_name() -> str:
+    """Detect a readable CPU description once and cache it."""
+    global _CACHED_CPU_NAME
+    if _CACHED_CPU_NAME is not None:
+        return _CACHED_CPU_NAME
+
+    cpu_label = platform.processor().strip()
+    if platform.system() == "Darwin":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                timeout=2,
+            ).strip()
+            if brand:
+                cpu_label = brand
+        except Exception:
+            pass
+    elif platform.system() == "Linux" and (not cpu_label or cpu_label == "x86_64"):
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.lower().startswith("model name"):
+                        cpu_label = line.split(":", 1)[1].strip()
+                        break
+        except Exception:
+            pass
+
+    cores = os.cpu_count() or 1
+    base = cpu_label or platform.machine() or "Unknown CPU"
+    _CACHED_CPU_NAME = f"{base} ({cores}T)"
+    return _CACHED_CPU_NAME
+
+
+def _get_apple_gpu_fallback() -> str:
+    """Best-effort Apple GPU label on macOS when nvidia-smi is unavailable."""
+    global _CACHED_MAC_GPU_NAME
+    if _CACHED_MAC_GPU_NAME is not None:
+        return _CACHED_MAC_GPU_NAME
+
+    label = "Apple Integrated GPU / CPU"
+    try:
+        brand = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            timeout=2,
+        ).strip()
+        if brand:
+            label = f"{brand} (Integrated GPU)"
+    except Exception:
+        pass
+    _CACHED_MAC_GPU_NAME = label
+    return _CACHED_MAC_GPU_NAME
+
+
+def get_gpu_telemetry() -> dict:
+    """Query live GPU name, VRAM, utilization, temperature, and power via nvidia-smi."""
+    telemetry = {
+        "gpu_name": "No NVIDIA GPU detected (CPU Only)",
+        "vram_total_mb": None,
+        "vram_free_mb": None,
+        "vram_used_mb": None,
+        "gpu_util_pct": None,
+        "gpu_temp_c": None,
+        "gpu_power_w": None,
+    }
+
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.free,memory.total,temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).strip()
+
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if lines:
+            parts = [p.strip() for p in lines[0].split(",")]
+            if len(parts) >= 7:
+                gpu_name = parts[0] or "NVIDIA GPU"
+                if len(lines) > 1:
+                    gpu_name = f"{gpu_name} (+{len(lines) - 1} more)"
+                telemetry.update({
+                    "gpu_name": gpu_name,
+                    "gpu_util_pct": _parse_float(parts[1]),
+                    "vram_used_mb": _parse_float(parts[2]),
+                    "vram_free_mb": _parse_float(parts[3]),
+                    "vram_total_mb": _parse_float(parts[4]),
+                    "gpu_temp_c": _parse_float(parts[5]),
+                    "gpu_power_w": _parse_float(parts[6]),
+                })
+                return telemetry
+    except Exception:
+        pass
+
+    if platform.system() == "Darwin":
+        telemetry["gpu_name"] = _get_apple_gpu_fallback()
+
+    return telemetry
+
+
+def collect_heartbeat_payload(machine_id: str, busy: bool) -> dict:
+    """Collect host hardware metadata and live GPU/CPU telemetry for heartbeat."""
+    vm = psutil.virtual_memory()
+    gpu = get_gpu_telemetry()
+    cpu_pct = round(psutil.cpu_percent(interval=None), 1)
+    return {
+        "machine_id": machine_id,
+        "agent_url": f"worker://{machine_id}",
+        "os": f"{platform.system()} {platform.release()}",
+        "cpu": get_cpu_name(),
+        "ram_total_gb": round(vm.total / (1024**3), 1),
+        "cpu_util_pct": cpu_pct,
+        "busy": busy,
+        **gpu,
+    }
+
+
+def _truncate_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    """Prevent overly large job output from overloading controller payloads."""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    omitted = len(text) - limit
+    return f"{text[:half]}\n\n... [{omitted} chars truncated] ...\n\n{text[-half:]}"
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Forcefully terminate a timed-out subprocess and any child workers it spawned."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def execute_remote_code(code: str, timeout: int = DEFAULT_EXEC_TIMEOUT) -> tuple[str, str]:
+    """
+    Validate syntax with compile(..., 'exec') and run dispatched Python code
+    inside an isolated temporary subprocess with a strict timeout.
+
+    Running in a dedicated subprocess keeps agent.py's globals/heartbeat loop
+    isolated, enforces a hard kill on infinite loops, captures stdout/stderr,
+    and preserves multiprocessing.Pool presets (e.g. max_cpu) on Windows/macOS.
+    """
+    if not code or not code.strip():
+        return ("Failed", "No code provided to execute.")
+
+    try:
+        compile(code, "<remote_job>", "exec")
+    except SyntaxError as exc:
+        line_preview = (exc.text or "").rstrip("\n")
+        pointer = ""
+        if exc.offset and exc.offset > 0:
+            pointer = " " * (exc.offset - 1) + "^"
+        msg = (
+            f"SyntaxError: {exc.msg} (line {exc.lineno}, column {exc.offset})\n"
+            f"  {line_preview}\n"
+            f"  {pointer}"
+        ).rstrip()
+        return ("Syntax Error", msg)
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    popen_kwargs: dict = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="gpu_fabric_job_") as tmpdir:
+            script_path = os.path.join(tmpdir, "remote_job.py")
+            with open(script_path, "w", encoding="utf-8") as fh:
+                fh.write(code)
+
+            proc = subprocess.Popen(
+                [sys.executable, "-u", script_path],
+                cwd=tmpdir,
+                **popen_kwargs,
+            )
+
+            try:
+                output, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(proc)
+                try:
+                    partial, _ = proc.communicate(timeout=5)
+                except Exception:
+                    partial = ""
+                partial_clean = _truncate_output((partial or "").strip())
+                msg = f"[TIMEOUT] Execution exceeded {timeout}s limit and was terminated."
+                if partial_clean:
+                    msg += f"\n\n--- Partial Output Before Timeout ---\n{partial_clean}"
+                return ("Timed Out", msg)
+
+            cleaned = _truncate_output((output or "").strip())
+            if proc.returncode == 0:
+                return ("Completed", cleaned or "(Job completed with no stdout/stderr output)")
+            return (
+                "Failed",
+                f"[Runtime Error / Exit Code {proc.returncode}]\n{cleaned}".strip(),
+            )
+    except Exception as exc:
+        return ("Failed", f"[Agent Execution Error] {type(exc).__name__}: {exc}")
+
+
+def post_json_safe(
+    session: requests.Session,
+    url: str,
+    payload: dict,
+    timeout: float = 15.0,
+    retries: int = 1,
+) -> dict | None:
+    """Send JSON POST safely with lightweight retry without crashing the heartbeat loop."""
+    for attempt in range(retries + 1):
+        try:
+            resp = session.post(url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            if attempt >= retries:
+                print(f"[warn] POST {url} failed: {exc}", flush=True)
+            else:
+                time.sleep(1.0)
+    return None
+
+
+def summarize_failure(output: str, fallback: str) -> str:
+    """Extract the most informative single line for live job status."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return fallback
+    return lines[-1][:180]
+
+
+def run_job_worker(
+    session: requests.Session,
+    controller_url: str,
+    machine_id: str,
+    job: dict,
+    exec_timeout: int,
+    busy_event: threading.Event,
+) -> None:
+    """Execute one dispatched job in a worker thread and report status/result."""
+    job_id = job["job_id"]
+    code = job.get("code", "")
+    status_url = f"{controller_url}/api/v1/job-status"
+    result_url = f"{controller_url}/api/v1/job-result"
+
+    try:
+        print(f"[job #{job_id}] Starting execution (timeout={exec_timeout}s)...", flush=True)
+        post_json_safe(
+            session,
+            status_url,
+            {
+                "job_id": job_id,
+                "machine_id": machine_id,
+                "status": "Running",
+                "progress_note": f"Executing on {machine_id} (timeout {exec_timeout}s)...",
+            },
+            retries=1,
+        )
+
+        status, output = execute_remote_code(code, timeout=exec_timeout)
+        if status == "Completed":
+            note = "Execution finished successfully"
+        elif status == "Timed Out":
+            note = f"Killed after exceeding {exec_timeout}s timeout"
+        elif status == "Syntax Error":
+            note = summarize_failure(output, "Syntax error in dispatched code")
+        else:
+            note = summarize_failure(output, "Runtime error during execution")
+
+        print(f"[job #{job_id}] {status}: {note}", flush=True)
+
+        post_json_safe(
+            session,
+            status_url,
+            {
+                "job_id": job_id,
+                "machine_id": machine_id,
+                "status": status,
+                "progress_note": note,
+            },
+            retries=1,
+        )
+        post_json_safe(
+            session,
+            result_url,
+            {
+                "job_id": job_id,
+                "machine_id": machine_id,
+                "code": code,
+                "status": status,
+                "output": output,
+            },
+            retries=2,
+        )
+    except Exception as exc:
+        print(f"[job #{job_id}] Unexpected worker error: {exc}", flush=True)
+        post_json_safe(
+            session,
+            result_url,
+            {
+                "job_id": job_id,
+                "machine_id": machine_id,
+                "code": code,
+                "status": "Failed",
+                "output": f"[Worker Error] {type(exc).__name__}: {exc}",
+            },
+            retries=1,
+        )
+    finally:
+        busy_event.clear()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="GPU Fabric Prototype Worker Agent")
+    parser.add_argument(
+        "--controller-url",
+        default=os.getenv("CONTROLLER_URL", DEFAULT_CONTROLLER_URL),
+        help=f"Controller base URL (default: {DEFAULT_CONTROLLER_URL})",
+    )
+    parser.add_argument(
+        "--machine-id",
+        default=None,
+        help="Explicit worker machine_id (overrides MACHINE_ID env var and auto-generated ID)",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=float(os.getenv("HEARTBEAT_INTERVAL", str(DEFAULT_HEARTBEAT_INTERVAL))),
+        help=f"Seconds between heartbeats (default: {DEFAULT_HEARTBEAT_INTERVAL})",
+    )
+    parser.add_argument(
+        "--exec-timeout",
+        type=int,
+        default=int(os.getenv("EXEC_TIMEOUT_SECONDS", str(DEFAULT_EXEC_TIMEOUT))),
+        help=f"Max seconds per remote job (default: {DEFAULT_EXEC_TIMEOUT})",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    controller_url = args.controller_url.strip().rstrip("/")
+    machine_id = resolve_machine_id(args.machine_id)
+    heartbeat_interval = max(1.0, args.heartbeat_interval)
+    exec_timeout = max(1, args.exec_timeout)
+
+    # Prime psutil CPU measurement so subsequent non-blocking calls report real utilization.
+    psutil.cpu_percent(interval=None)
+
+    heartbeat_url = f"{controller_url}/api/v1/heartbeat"
+    print(f"GPU Fabric Worker starting")
+    print(f"  Machine ID         : {machine_id}")
+    print(f"  Controller URL     : {heartbeat_url}")
+    print(f"  Heartbeat Interval : {heartbeat_interval}s")
+    print(f"  Exec Timeout       : {exec_timeout}s")
+
+    session = requests.Session()
+    busy_event = threading.Event()
+    job_thread: threading.Thread | None = None
+
+    try:
+        while True:
+            is_busy = busy_event.is_set() and job_thread is not None and job_thread.is_alive()
+            if busy_event.is_set() and not is_busy:
+                busy_event.clear()
+
+            payload = collect_heartbeat_payload(machine_id, busy=is_busy)
+            resp_data = post_json_safe(session, heartbeat_url, payload, timeout=15.0, retries=0)
+
+            if resp_data and isinstance(resp_data.get("job"), dict) and not busy_event.is_set():
+                job = resp_data["job"]
+                busy_event.set()
+                job_thread = threading.Thread(
+                    target=run_job_worker,
+                    args=(session, controller_url, machine_id, job, exec_timeout, busy_event),
+                    daemon=True,
+                )
+                job_thread.start()
+
+            time.sleep(heartbeat_interval)
+    except KeyboardInterrupt:
+        print("\nWorker shutting down cleanly.")
+
+
+if __name__ == "__main__":
+    main()
