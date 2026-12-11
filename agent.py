@@ -139,6 +139,31 @@ def _get_apple_gpu_fallback() -> str:
     return _CACHED_MAC_GPU_NAME
 
 
+def get_cpu_temperature() -> float | None:
+    """Read real CPU temperature via psutil sensors where supported by the OS, else None."""
+    if not hasattr(psutil, "sensors_temperatures"):
+        return None
+    try:
+        sensors = psutil.sensors_temperatures()
+    except Exception:
+        return None
+    if not sensors:
+        return None
+
+    preferred = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "acpitz")
+    for key in preferred:
+        entries = sensors.get(key) or []
+        vals = [e.current for e in entries if e.current is not None and 0 < e.current < 150]
+        if vals:
+            return round(sum(vals) / len(vals), 1)
+
+    for entries in sensors.values():
+        vals = [e.current for e in entries if e.current is not None and 0 < e.current < 150]
+        if vals:
+            return round(sum(vals) / len(vals), 1)
+    return None
+
+
 def get_gpu_telemetry() -> dict:
     """Query live GPU name, VRAM, utilization, temperature, and power via nvidia-smi."""
     telemetry = {
@@ -164,22 +189,42 @@ def get_gpu_telemetry() -> dict:
         ).strip()
 
         lines = [line.strip() for line in out.splitlines() if line.strip()]
-        if lines:
-            parts = [p.strip() for p in lines[0].split(",")]
+        parsed_gpus = []
+        for line in lines:
+            parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 7:
-                gpu_name = parts[0] or "NVIDIA GPU"
-                if len(lines) > 1:
-                    gpu_name = f"{gpu_name} (+{len(lines) - 1} more)"
-                telemetry.update({
-                    "gpu_name": gpu_name,
-                    "gpu_util_pct": _parse_float(parts[1]),
-                    "vram_used_mb": _parse_float(parts[2]),
-                    "vram_free_mb": _parse_float(parts[3]),
-                    "vram_total_mb": _parse_float(parts[4]),
-                    "gpu_temp_c": _parse_float(parts[5]),
-                    "gpu_power_w": _parse_float(parts[6]),
+                parsed_gpus.append({
+                    "name": parts[0] or "NVIDIA GPU",
+                    "util": _parse_float(parts[1]),
+                    "used": _parse_float(parts[2]),
+                    "free": _parse_float(parts[3]),
+                    "total": _parse_float(parts[4]),
+                    "temp": _parse_float(parts[5]),
+                    "power": _parse_float(parts[6]),
                 })
-                return telemetry
+
+        if parsed_gpus:
+            gpu_name = parsed_gpus[0]["name"]
+            if len(parsed_gpus) > 1:
+                gpu_name = f"{len(parsed_gpus)}x {gpu_name}"
+
+            utils = [g["util"] for g in parsed_gpus if g["util"] is not None]
+            useds = [g["used"] for g in parsed_gpus if g["used"] is not None]
+            frees = [g["free"] for g in parsed_gpus if g["free"] is not None]
+            totals = [g["total"] for g in parsed_gpus if g["total"] is not None]
+            temps = [g["temp"] for g in parsed_gpus if g["temp"] is not None]
+            powers = [g["power"] for g in parsed_gpus if g["power"] is not None]
+
+            telemetry.update({
+                "gpu_name": gpu_name,
+                "gpu_util_pct": round(sum(utils) / len(utils), 1) if utils else None,
+                "vram_used_mb": round(sum(useds), 1) if useds else None,
+                "vram_free_mb": round(sum(frees), 1) if frees else None,
+                "vram_total_mb": round(sum(totals), 1) if totals else None,
+                "gpu_temp_c": round(max(temps), 1) if temps else None,
+                "gpu_power_w": round(sum(powers), 1) if powers else None,
+            })
+            return telemetry
     except Exception:
         pass
 
@@ -200,7 +245,10 @@ def collect_heartbeat_payload(machine_id: str, busy: bool) -> dict:
         "os": f"{platform.system()} {platform.release()}",
         "cpu": get_cpu_name(),
         "ram_total_gb": round(vm.total / (1024**3), 1),
+        "ram_used_gb": round(vm.used / (1024**3), 1),
+        "ram_percent": round(vm.percent, 1),
         "cpu_util_pct": cpu_pct,
+        "cpu_temp_c": get_cpu_temperature(),
         "busy": busy,
         **gpu,
     }
@@ -347,7 +395,6 @@ def summarize_failure(output: str, fallback: str) -> str:
 
 
 def run_job_worker(
-    session: requests.Session,
     controller_url: str,
     machine_id: str,
     job: dict,
@@ -361,68 +408,70 @@ def run_job_worker(
     result_url = f"{controller_url}/api/v1/job-result"
 
     try:
-        print(f"[job #{job_id}] Starting execution (timeout={exec_timeout}s)...", flush=True)
-        post_json_safe(
-            session,
-            status_url,
-            {
-                "job_id": job_id,
-                "machine_id": machine_id,
-                "status": "Running",
-                "progress_note": f"Executing on {machine_id} (timeout {exec_timeout}s)...",
-            },
-            retries=1,
-        )
+        with requests.Session() as session:
+            print(f"[job #{job_id}] Starting execution (timeout={exec_timeout}s)...", flush=True)
+            post_json_safe(
+                session,
+                status_url,
+                {
+                    "job_id": job_id,
+                    "machine_id": machine_id,
+                    "status": "Running",
+                    "progress_note": f"Executing on {machine_id} (timeout {exec_timeout}s)...",
+                },
+                retries=1,
+            )
 
-        status, output = execute_remote_code(code, timeout=exec_timeout)
-        if status == "Completed":
-            note = "Execution finished successfully"
-        elif status == "Timed Out":
-            note = f"Killed after exceeding {exec_timeout}s timeout"
-        elif status == "Syntax Error":
-            note = summarize_failure(output, "Syntax error in dispatched code")
-        else:
-            note = summarize_failure(output, "Runtime error during execution")
+            status, output = execute_remote_code(code, timeout=exec_timeout)
+            if status == "Completed":
+                note = "Execution finished successfully"
+            elif status == "Timed Out":
+                note = f"Killed after exceeding {exec_timeout}s timeout"
+            elif status == "Syntax Error":
+                note = summarize_failure(output, "Syntax error in dispatched code")
+            else:
+                note = summarize_failure(output, "Runtime error during execution")
 
-        print(f"[job #{job_id}] {status}: {note}", flush=True)
+            print(f"[job #{job_id}] {status}: {note}", flush=True)
 
-        post_json_safe(
-            session,
-            status_url,
-            {
-                "job_id": job_id,
-                "machine_id": machine_id,
-                "status": status,
-                "progress_note": note,
-            },
-            retries=1,
-        )
-        post_json_safe(
-            session,
-            result_url,
-            {
-                "job_id": job_id,
-                "machine_id": machine_id,
-                "code": code,
-                "status": status,
-                "output": output,
-            },
-            retries=2,
-        )
+            post_json_safe(
+                session,
+                status_url,
+                {
+                    "job_id": job_id,
+                    "machine_id": machine_id,
+                    "status": status,
+                    "progress_note": note,
+                },
+                retries=1,
+            )
+            post_json_safe(
+                session,
+                result_url,
+                {
+                    "job_id": job_id,
+                    "machine_id": machine_id,
+                    "code": code,
+                    "status": status,
+                    "output": output,
+                },
+                retries=2,
+            )
     except Exception as exc:
         print(f"[job #{job_id}] Unexpected worker error: {exc}", flush=True)
-        post_json_safe(
-            session,
-            result_url,
-            {
-                "job_id": job_id,
-                "machine_id": machine_id,
-                "code": code,
-                "status": "Failed",
-                "output": f"[Worker Error] {type(exc).__name__}: {exc}",
-            },
-            retries=1,
-        )
+        with requests.Session() as err_session:
+            post_json_safe(
+                err_session,
+                result_url,
+                {
+                    "job_id": job_id,
+                    "machine_id": machine_id,
+                    "code": code,
+                    "status": "Failed",
+                    "output": f"[Worker Error] {type(exc).__name__}: {exc}",
+                },
+                retries=1,
+            )
     finally:
         busy_event.clear()
 
@@ -489,7 +538,7 @@ def main() -> None:
                 busy_event.set()
                 job_thread = threading.Thread(
                     target=run_job_worker,
-                    args=(session, controller_url, machine_id, job, exec_timeout, busy_event),
+                    args=(controller_url, machine_id, job, exec_timeout, busy_event),
                     daemon=True,
                 )
                 job_thread.start()

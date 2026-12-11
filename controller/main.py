@@ -15,6 +15,51 @@ JOB_COUNTER = 1
 MAX_COMPLETED_HISTORY = 50
 
 PRESETS: dict[str, dict[str, str]] = {
+    "gpu_telemetry": {
+        "label": "GPU Snapshot",
+        "code": """import subprocess, platform, psutil
+
+vm = psutil.virtual_memory()
+print(f"Host: {platform.node()} | OS: {platform.system()} {platform.release()}")
+print(f"CPU Load: {psutil.cpu_percent(interval=0.5)}% | RAM: {vm.used / (1024**3):.1f} / {vm.total / (1024**3):.1f} GB ({vm.percent}%)")
+
+try:
+    out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    ).strip()
+    if not out:
+        print("No NVIDIA GPUs reported by nvidia-smi.")
+    for line in out.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) >= 8:
+            used_pct = (float(p[4]) / float(p[5]) * 100.0) if float(p[5]) > 0 else 0.0
+            print(f"--- GPU [{p[0]}]: {p[1]} ---")
+            print(f"  GPU Utilization : {p[2]} %  (Memory Controller: {p[3]} %)")
+            print(f"  VRAM Used/Total : {p[4]} / {p[5]} MiB ({used_pct:.1f}%)")
+            print(f"  Temperature     : {p[6]} C")
+            print(f"  Power Draw      : {p[7]} W")
+    try:
+        extra = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,clocks.sm,power.limit", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        for line in extra.splitlines():
+            ep = [x.strip() for x in line.split(",")]
+            if len(ep) >= 3:
+                print(f"  GPU [{ep[0]}] Clocks/Limit: SM {ep[1]} MHz | Power Limit {ep[2]} W")
+    except Exception:
+        pass
+except Exception as e:
+    print(f"nvidia-smi unavailable on this host ({e})")
+""",
+    },
     "max_gpu": {
         "label": "FP32 Matrix Stress",
         "code": """import subprocess, time, platform
@@ -88,7 +133,7 @@ except Exception as e:
 """,
     },
     "vram_burn": {
-        "label": "VRAM Memory Burn",
+        "label": "VRAM Burn",
         "code": """import subprocess, time, platform
 
 def _fmt_smi():
@@ -148,7 +193,7 @@ except Exception as e:
 """,
     },
     "max_cpu": {
-        "label": "Max Multi-Core CPU + RAM Stress",
+        "label": "CPU Stress",
         "code": """import multiprocessing as mp
 import os, time, platform, psutil
 
@@ -176,51 +221,6 @@ if __name__ == "__main__":
     print(f"Post-Load CPU: {psutil.cpu_percent(interval=0.5)}% | RAM: {vm.used / (1024**3):.1f} / {vm.total / (1024**3):.1f} GB ({vm.percent}%)")
 """,
     },
-    "gpu_telemetry": {
-        "label": "Live GPU & Hardware Snapshot",
-        "code": """import subprocess, platform, psutil
-
-vm = psutil.virtual_memory()
-print(f"Host: {platform.node()} | OS: {platform.system()} {platform.release()}")
-print(f"CPU Load: {psutil.cpu_percent(interval=0.5)}% | RAM: {vm.used / (1024**3):.1f} / {vm.total / (1024**3):.1f} GB ({vm.percent}%)")
-
-try:
-    out = subprocess.check_output(
-        [
-            "nvidia-smi",
-            "--query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw",
-            "--format=csv,noheader,nounits",
-        ],
-        text=True,
-        stderr=subprocess.DEVNULL,
-    ).strip()
-    if not out:
-        print("No NVIDIA GPUs reported by nvidia-smi.")
-    for line in out.splitlines():
-        p = [x.strip() for x in line.split(",")]
-        if len(p) >= 8:
-            used_pct = (float(p[4]) / float(p[5]) * 100.0) if float(p[5]) > 0 else 0.0
-            print(f"--- GPU [{p[0]}]: {p[1]} ---")
-            print(f"  GPU Utilization : {p[2]} %  (Memory Controller: {p[3]} %)")
-            print(f"  VRAM Used/Total : {p[4]} / {p[5]} MiB ({used_pct:.1f}%)")
-            print(f"  Temperature     : {p[6]} C")
-            print(f"  Power Draw      : {p[7]} W")
-    try:
-        extra = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,clocks.sm,power.limit", "--format=csv,noheader,nounits"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        for line in extra.splitlines():
-            ep = [x.strip() for x in line.split(",")]
-            if len(ep) >= 3:
-                print(f"  GPU [{ep[0]}] Clocks/Limit: SM {ep[1]} MHz | Power Limit {ep[2]} W")
-    except Exception:
-        pass
-except Exception as e:
-    print(f"nvidia-smi unavailable on this host ({e})")
-""",
-    },
 }
 
 
@@ -230,6 +230,8 @@ class HeartbeatPayload(BaseModel):
     os: str
     cpu: str
     ram_total_gb: float
+    ram_used_gb: float | None = None
+    ram_percent: float | None = None
     gpu_name: str
     vram_total_mb: float | None = None
     vram_free_mb: float | None = None
@@ -238,6 +240,7 @@ class HeartbeatPayload(BaseModel):
     gpu_temp_c: float | None = None
     gpu_power_w: float | None = None
     cpu_util_pct: float | None = None
+    cpu_temp_c: float | None = None
     busy: bool = False
 
 
@@ -264,13 +267,13 @@ def compute_heartbeat_status(last_seen_iso: str) -> tuple[int, str, str]:
             seen_dt = seen_dt.replace(tzinfo=timezone.utc)
         age = max(0, int((datetime.now(timezone.utc) - seen_dt).total_seconds()))
     except Exception:
-        return (9999, "Offline / Stale (unknown)", "hb-stale")
+        return (9999, "Stale · unknown", "hb-stale")
 
     if age <= 10:
-        return (age, f"Online ({age}s ago)", "hb-online")
+        return (age, f"Live · {age}s ago", "hb-online")
     if age <= 45:
-        return (age, f"Idle ({age}s ago)", "hb-idle")
-    return (age, f"Offline / Stale ({age}s ago)", "hb-stale")
+        return (age, f"Idle · {age}s ago", "hb-idle")
+    return (age, f"Stale · {age}s ago", "hb-stale")
 
 
 def enrich_provider(provider: dict) -> dict:
@@ -284,44 +287,14 @@ def enrich_provider(provider: dict) -> dict:
     }
 
 
-def _estimate_node_tflops(provider: dict) -> float:
-    """Rough lightweight FP32 TFLOPS estimate for cluster summary display."""
-    gpu = (provider.get("gpu_name") or "").upper()
-    vram_mb = provider.get("vram_total_mb") or 0
-    if not gpu or "NO NVIDIA" in gpu or "CPU ONLY" in gpu:
-        return 0.5
-    known = [
-        ("4090", 82.6),
-        ("4080", 48.7),
-        ("4070 TI", 40.1),
-        ("4070", 29.1),
-        ("4060", 15.1),
-        ("4050", 9.0),
-        ("3090", 35.6),
-        ("3080", 29.8),
-        ("3070", 20.3),
-        ("3060", 12.7),
-        ("A100", 19.5),
-        ("H100", 67.0),
-        ("L4", 30.3),
-        ("T4", 8.1),
-    ]
-    for token, tflops in known:
-        if token in gpu:
-            return tflops
-    if vram_mb:
-        return round(max(4.0, (float(vram_mb) / 1024.0) * 1.5), 1)
-    return 8.0
-
-
 def _preset_label_for_code(code: str) -> str:
     """Identify matching preset name for cleaner display in the executions table."""
     stripped = (code or "").strip()
-    for key, info in PRESETS.items():
+    for info in PRESETS.values():
         if stripped == info["code"].strip():
             return info["label"]
     first_line = stripped.splitlines()[0] if stripped else "Custom Script"
-    return f"Custom: {first_line[:44]}"
+    return f"Custom · {first_line[:44]}"
 
 
 def _queue_job_for_machine(machine_id: str, selected_code: str) -> None:
@@ -375,13 +348,7 @@ def create_job(
         return RedirectResponse(url="/", status_code=303)
 
     if machine_id == "__all__":
-        nvidia_targets = [
-            mid
-            for mid, p in PROVIDERS.items()
-            if p.get("vram_total_mb") is not None or "nvidia" in (p.get("gpu_name") or "").lower()
-        ]
-        targets = nvidia_targets if nvidia_targets else list(PROVIDERS.keys())
-        for target_id in targets:
+        for target_id in list(PROVIDERS.keys()):
             _queue_job_for_machine(target_id, selected_code)
     else:
         _queue_job_for_machine(machine_id, selected_code)
@@ -424,19 +391,15 @@ def get_state():
     })
 
 
-def json_code_literal(code: str) -> str:
-    """Safely serialize Python code or dict into an inline JS literal."""
-    return json.dumps(code).replace("</", "<\\/")
+def json_code_literal(data) -> str:
+    """Safely serialize Python data into an inline JS literal."""
+    return json.dumps(data).replace("</", "<\\/")
 
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
     enriched = [enrich_provider(p) for p in PROVIDERS.values()]
-    active_count = sum(1 for p in enriched if p["heartbeat_age_sec"] <= 45)
-    total_vram_gb = sum((p.get("vram_total_mb") or 0.0) / 1024.0 for p in enriched)
-    total_tflops = sum(_estimate_node_tflops(p) for p in enriched)
-
-    node_options_html = '<option value="__all__">All Available NVIDIA Nodes</option>'
+    node_options_html = '<option value="__all__">All Nodes</option>'
     for p in enriched:
         mid = html.escape(p["machine_id"])
         gpu_short = html.escape(p.get("gpu_name") or "Worker")
@@ -445,247 +408,205 @@ def dashboard():
     presets_payload = {
         k: {"label": v["label"], "code": v["code"]} for k, v in PRESETS.items()
     }
-    default_editor_code = html.escape(PRESETS["max_gpu"]["code"])
+    default_editor_code = html.escape(PRESETS["gpu_telemetry"]["code"])
 
     return f"""<!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GPU FABRIC — Decentralized Compute Mesh</title>
+  <title>GPU Fabric — Decentralized Compute Controller</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
-    :root {{
-      color-scheme: dark;
-    }}
     body {{
-      background-color: #0A0D10;
-      color: #E2E8F0;
-      background-image:
-        radial-gradient(circle at 15% 0%, rgba(118, 185, 0, 0.08), transparent 38%),
-        radial-gradient(circle at 85% 10%, rgba(0, 255, 102, 0.05), transparent 32%),
-        linear-gradient(rgba(30, 41, 59, 0.22) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(30, 41, 59, 0.22) 1px, transparent 1px);
-      background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+      background-color: #F8FAFC;
+      color: #0F172A;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
     }}
-    ::-webkit-scrollbar {{
-      width: 7px;
-      height: 7px;
-    }}
-    ::-webkit-scrollbar-track {{
-      background: #07090C;
-    }}
-    ::-webkit-scrollbar-thumb {{
-      background: #1E293B;
-      border-radius: 9999px;
-    }}
-    ::-webkit-scrollbar-thumb:hover {{
-      background: #76B900;
-    }}
-    .mesh-glow {{
-      box-shadow: 0 0 24px rgba(118, 185, 0, 0.14);
-    }}
-    @keyframes sparkPulse {{
-      0%, 100% {{ opacity: 0.55; }}
-      50% {{ opacity: 1; }}
-    }}
-    .spark-anim {{
-      animation: sparkPulse 2.6s ease-in-out infinite;
+    .tabular-nums {{
+      font-variant-numeric: tabular-nums;
     }}
   </style>
 </head>
-<body class="min-h-screen bg-[#0A0D10] text-slate-200 antialiased selection:bg-[#76B900]/30 selection:text-[#00FF66]">
-  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+<body class="min-h-screen bg-[#F8FAFC] text-slate-900 antialiased selection:bg-[#76B900]/20 selection:text-slate-900">
+  <div class="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-8">
 
-    <!-- Top Navigation / Header Bar -->
-    <header class="bg-[#131921]/80 backdrop-blur-md border border-[#1E293B] rounded-2xl px-5 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 mesh-glow">
-      <div class="flex items-center gap-4">
-        <div class="w-11 h-11 rounded-xl bg-[#07090C] border border-[#76B900]/40 flex items-center justify-center shadow-[0_0_18px_rgba(118,185,0,0.28)] shrink-0">
-          <svg class="w-6 h-6 text-[#76B900]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="6" y="6" width="12" height="12" rx="2" class="text-[#00FF66]" />
-            <path d="M9 9h6v6H9z" fill="rgba(118,185,0,0.22)" />
+    <!-- Header -->
+    <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-6 border-b border-[#E2E8F0]">
+      <div class="flex items-center gap-3.5">
+        <div class="w-10 h-10 rounded-xl bg-white border border-[#E2E8F0] shadow-sm flex items-center justify-center shrink-0">
+          <svg class="w-5 h-5 text-[#76B900]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+            <path d="M9 9h6v6H9z" fill="rgba(118,185,0,0.18)" />
             <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
           </svg>
         </div>
         <div>
-          <div class="flex flex-wrap items-center gap-3">
-            <h1 class="text-xl sm:text-2xl font-extrabold tracking-wider text-white">GPU FABRIC</h1>
-            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-full bg-[#76B900]/10 text-[#76B900] border border-[#76B900]/30 animate-pulse">● FABRIC MESH ACTIVE</span>
+          <div class="flex items-center gap-2.5">
+            <h1 class="text-xl font-bold tracking-tight text-slate-900">GPU Fabric</h1>
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-[#76B900]/10 text-[#4D7C0F] border border-[#76B900]/30">
+              <span class="w-1.5 h-1.5 rounded-full bg-[#76B900]"></span>
+              Prototype Mesh
+            </span>
           </div>
-          <p class="text-[11px] font-semibold tracking-[0.22em] text-slate-400 uppercase mt-0.5">DECENTRALIZED COMPUTE MESH</p>
+          <p class="text-sm text-slate-500">Live multi-node hardware telemetry &amp; remote Python/CUDA dispatch</p>
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2.5 text-xs font-mono">
-        <div id="badge-active-nodes" class="px-3 py-1.5 rounded-lg bg-[#07090C] border border-[#76B900]/30 text-[#00FF66] font-semibold">
-          {active_count} ACTIVE NODE{"" if active_count == 1 else "S"}
-        </div>
-        <div id="badge-total-compute" class="px-3 py-1.5 rounded-lg bg-[#07090C] border border-[#1E293B] text-slate-300">
-          TOTAL COMPUTE: <span class="text-[#76B900] font-semibold">~{total_tflops:.1f} TFLOPS</span>
-        </div>
-        <div id="badge-total-vram" class="px-3 py-1.5 rounded-lg bg-[#07090C] border border-[#1E293B] text-slate-300">
-          TOTAL VRAM: <span class="text-white font-semibold">{total_vram_gb:.1f} GB</span>
-        </div>
-        <div id="badge-latency" class="px-3 py-1.5 rounded-lg bg-[#07090C] border border-[#1E293B] text-slate-300">
-          LATENCY: <span class="text-[#00FF66] font-semibold">~--ms</span>
-        </div>
+      <div class="flex items-center gap-2 text-xs text-slate-500">
+        <span id="poll-indicator" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E2E8F0] font-medium text-slate-600 tabular-nums">
+          <span class="w-2 h-2 rounded-full bg-[#76B900]"></span>
+          Live · /api/v1/state
+        </span>
       </div>
     </header>
 
-    <!-- Two-Column Main Grid -->
-    <main class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-
-      <!-- Left Column: Connected NVIDIA Worker Nodes -->
-      <section class="lg:col-span-5 space-y-4">
-        <div class="flex items-center justify-between px-1">
-          <h2 class="text-xs font-bold tracking-[0.18em] text-slate-300 uppercase">CONNECTED NVIDIA WORKER NODES</h2>
-          <span id="nodes-count-sub" class="text-[11px] font-mono text-slate-500">{len(enriched)} registered</span>
-        </div>
-
-        <div id="providers-list" class="space-y-4">
-          <div id="no-providers-card" class="bg-[#131921]/80 backdrop-blur-md border border-[#1E293B] rounded-xl p-6 text-center space-y-2">
-            <div class="text-sm font-semibold text-slate-300">No providers connected yet</div>
-            <p class="text-xs text-slate-400">Waiting for worker agent heartbeat. Run <code class="px-1.5 py-0.5 rounded bg-[#07090C] text-[#76B900] border border-[#1E293B]">python agent.py</code> on a GPU node to join the mesh.</p>
-          </div>
-        </div>
-      </section>
-
-      <!-- Right Column: Dispatch Compute Job -->
-      <section class="lg:col-span-7 space-y-4">
-        <div class="flex items-center justify-between px-1">
-          <h2 class="text-xs font-bold tracking-[0.18em] text-slate-300 uppercase">DISPATCH COMPUTE JOB</h2>
-          <span class="text-[11px] font-mono text-[#76B900]">TARGETED MESH EXECUTION</span>
-        </div>
-
-        <div class="bg-[#131921]/80 backdrop-blur-md border border-[#1E293B] rounded-2xl p-5 sm:p-6 space-y-5">
-
-          <!-- Target Node Selector -->
-          <div>
-            <label for="target-machine-select" class="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
-              Target Node
-            </label>
-            <select
-              id="target-machine-select"
-              class="w-full bg-[#07090C] text-slate-100 text-sm font-mono border border-[#1E293B] rounded-lg px-3.5 py-2.5 outline-none focus:border-[#76B900] focus:ring-1 focus:ring-[#76B900]/30 transition"
-            >
-              {node_options_html}
-            </select>
-          </div>
-
-          <!-- Quick Stress Presets -->
-          <div>
-            <div class="flex items-center justify-between mb-2">
-              <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Quick Stress Presets</span>
-              <span class="text-[11px] text-slate-500 font-mono">Routes to selected Target Node</span>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <form action="/api/v1/jobs" method="post" class="preset-dispatch-form">
-                <input type="hidden" name="machine_id" value="__all__" class="synced-machine-id" />
-                <input type="hidden" name="preset" value="max_gpu" />
-                <button
-                  type="submit"
-                  class="w-full h-full text-left bg-[#07090C]/90 hover:bg-[#0D131A] border border-[#1E293B] hover:border-[#76B900]/70 hover:shadow-[0_0_18px_rgba(118,185,0,0.16)] rounded-xl p-3.5 transition-all duration-200 group"
-                >
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm font-bold text-white group-hover:text-[#00FF66] transition">⚡ FP32 Matrix Stress</span>
-                  </div>
-                  <p class="text-[11px] text-slate-400 mt-1 leading-relaxed">Bold matrix benchmark, heavy GPU load</p>
-                </button>
-              </form>
-
-              <form action="/api/v1/jobs" method="post" class="preset-dispatch-form">
-                <input type="hidden" name="machine_id" value="__all__" class="synced-machine-id" />
-                <input type="hidden" name="preset" value="vram_burn" />
-                <button
-                  type="submit"
-                  class="w-full h-full text-left bg-[#07090C]/90 hover:bg-[#0D131A] border border-[#1E293B] hover:border-[#76B900]/70 hover:shadow-[0_0_18px_rgba(118,185,0,0.16)] rounded-xl p-3.5 transition-all duration-200 group"
-                >
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm font-bold text-white group-hover:text-[#00FF66] transition">🔥 VRAM Memory Burn</span>
-                  </div>
-                  <p class="text-[11px] text-slate-400 mt-1 leading-relaxed">Allocate maximum available GPU memory</p>
-                </button>
-              </form>
-
-              <button
-                type="button"
-                id="btn-custom-compute"
-                class="w-full h-full text-left bg-[#07090C]/90 hover:bg-[#0D131A] border border-[#1E293B] hover:border-[#76B900]/70 hover:shadow-[0_0_18px_rgba(118,185,0,0.16)] rounded-xl p-3.5 transition-all duration-200 group"
-              >
-                <div class="flex items-center justify-between">
-                  <span class="text-sm font-bold text-white group-hover:text-[#00FF66] transition">⚙️ Custom Compute</span>
-                </div>
-                <p class="text-[11px] text-slate-400 mt-1 leading-relaxed">Dispatched script test — edit &amp; run below</p>
-              </button>
-            </div>
-          </div>
-
-          <!-- Expanded Code Workspace -->
-          <form action="/api/v1/jobs" method="post" id="custom-dispatch-form" class="space-y-4">
-            <input type="hidden" name="machine_id" value="__all__" id="custom-machine-id" class="synced-machine-id" />
-
-            <div class="space-y-2">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Code Workspace (Python / PyTorch / CUDA)</span>
-                <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                  <button type="button" data-load-preset="gpu_telemetry" class="px-2 py-0.5 rounded bg-[#07090C] border border-[#1E293B] hover:border-[#76B900] text-slate-300 hover:text-[#76B900] transition">GPU Snapshot</button>
-                  <button type="button" data-load-preset="max_gpu" class="px-2 py-0.5 rounded bg-[#07090C] border border-[#1E293B] hover:border-[#76B900] text-slate-300 hover:text-[#76B900] transition">FP32 Matrix</button>
-                  <button type="button" data-load-preset="vram_burn" class="px-2 py-0.5 rounded bg-[#07090C] border border-[#1E293B] hover:border-[#76B900] text-slate-300 hover:text-[#76B900] transition">VRAM Burn</button>
-                  <button type="button" data-load-preset="max_cpu" class="px-2 py-0.5 rounded bg-[#07090C] border border-[#1E293B] hover:border-[#76B900] text-slate-300 hover:text-[#76B900] transition">CPU Stress</button>
-                </div>
-              </div>
-
-              <div class="relative flex rounded-lg overflow-hidden border border-[#1E293B] bg-[#07090C] focus-within:border-[#76B900] focus-within:ring-1 focus-within:ring-[#76B900]/30 transition">
-                <pre
-                  id="editor-gutter"
-                  aria-hidden="true"
-                  class="hidden sm:block select-none py-4 px-3 text-right font-mono text-xs leading-6 text-slate-600 bg-[#050709] border-r border-[#1E293B]/70 overflow-hidden min-w-[2.75rem]"
-                >1</pre>
-                <textarea
-                  id="custom-code-editor"
-                  name="code"
-                  spellcheck="false"
-                  placeholder="# Write Python / CUDA / PyTorch code to dispatch to the selected GPU node..."
-                  class="bg-[#07090C] font-mono text-sm leading-6 text-slate-100 border-0 h-64 md:h-72 w-full p-4 outline-none resize-y"
-                >{default_editor_code}</textarea>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              class="bg-[#76B900] hover:bg-[#86D000] text-[#0A0D10] font-bold py-3.5 px-6 rounded-lg w-full transition-all duration-200 shadow-lg shadow-[#76B900]/20 tracking-wide cursor-pointer"
-            >
-              DISPATCH TO FABRIC [↗]
-            </button>
-          </form>
-        </div>
-      </section>
-    </main>
-
-    <!-- Bottom Section: Live Worker Executions & Results -->
-    <section class="space-y-3">
-      <div class="flex items-center justify-between px-1">
-        <h2 class="text-xs font-bold tracking-[0.18em] text-slate-300 uppercase">LIVE WORKER EXECUTIONS &amp; RESULTS</h2>
-        <span id="executions-summary" class="text-[11px] font-mono text-slate-500">Polling /api/v1/state every 3s</span>
+    <!-- 2. Dynamic Cluster Overview Strip -->
+    <section aria-label="Cluster Overview" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="bg-white border border-[#E2E8F0] rounded-xl p-5 shadow-xs space-y-1.5">
+        <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Active Nodes</div>
+        <div id="stat-nodes" class="text-2xl font-bold text-slate-900 tabular-nums">0 / 0</div>
+        <div id="stat-nodes-sub" class="text-xs text-slate-500 tabular-nums">Waiting for worker heartbeats</div>
       </div>
 
-      <div class="bg-[#131921]/80 backdrop-blur-md border border-[#1E293B] rounded-2xl overflow-hidden">
+      <div class="bg-white border border-[#E2E8F0] rounded-xl p-5 shadow-xs space-y-2">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-medium uppercase tracking-wider text-slate-500">Avg GPU Load</span>
+          <span id="stat-gpu-count" class="text-xs text-slate-400 tabular-nums">0 GPUs</span>
+        </div>
+        <div id="stat-gpu-load" class="text-2xl font-bold text-slate-900 tabular-nums">N/A</div>
+        <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+          <div id="stat-gpu-bar" class="h-full bg-[#76B900] transition-all duration-500" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div class="bg-white border border-[#E2E8F0] rounded-xl p-5 shadow-xs space-y-1.5">
+        <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Cluster VRAM</div>
+        <div id="stat-vram" class="text-2xl font-bold text-slate-900 tabular-nums">N/A</div>
+        <div id="stat-vram-sub" class="text-xs text-slate-500 tabular-nums">Used / Total across GPUs</div>
+      </div>
+
+      <div class="bg-white border border-[#E2E8F0] rounded-xl p-5 shadow-xs space-y-1.5">
+        <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Cluster CPU &amp; RAM</div>
+        <div id="stat-cpu-ram" class="text-2xl font-bold text-slate-900 tabular-nums">N/A</div>
+        <div id="stat-cpu-ram-sub" class="text-xs text-slate-500 tabular-nums">RAM Used / Total</div>
+      </div>
+    </section>
+
+    <!-- 3. Connected Worker Nodes Section -->
+    <section class="space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-base font-semibold text-slate-900">Connected Worker Nodes</h2>
+          <p class="text-xs text-slate-500">Click any node card to target it in the Compute Runner below</p>
+        </div>
+        <span id="nodes-badge" class="text-xs font-medium text-slate-500 tabular-nums">0 registered</span>
+      </div>
+
+      <div id="providers-grid" class="grid grid-cols-1 md:grid-cols-2 gap-5">
+        <div class="md:col-span-2 bg-white border border-[#E2E8F0] rounded-xl p-8 text-center space-y-2">
+          <div class="text-sm font-semibold text-slate-700">No worker nodes connected yet</div>
+          <p class="text-xs text-slate-500">
+            Run <code class="px-1.5 py-0.5 rounded bg-slate-100 border border-[#E2E8F0] text-slate-800 font-mono">python agent.py</code> on a machine to start reporting telemetry.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Compute Runner & Code Workspace -->
+    <section class="bg-white border border-[#E2E8F0] rounded-xl p-6 shadow-xs space-y-6">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 class="text-base font-semibold text-slate-900">Compute Runner &amp; Code Workspace</h2>
+          <p class="text-xs text-slate-500">Select a target machine and preset, or edit custom Python/CUDA code before dispatching</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <label for="target-machine-select" class="text-xs font-medium text-slate-600 whitespace-nowrap">Target Node</label>
+          <select
+            id="target-machine-select"
+            class="w-full sm:w-auto sm:max-w-xs bg-white border border-[#E2E8F0] rounded-lg px-3 py-2 text-sm font-mono text-slate-800 outline-none focus:border-[#76B900] focus:ring-2 focus:ring-[#76B900]/20 transition"
+          >
+            {node_options_html}
+          </select>
+        </div>
+      </div>
+
+      <!-- Preset Buttons -->
+      <div class="flex flex-wrap items-center gap-2" role="group" aria-label="Compute Presets">
+        <button type="button" data-preset-key="gpu_telemetry" class="preset-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#76B900] bg-[#76B900]/10 text-[#3F6212] transition cursor-pointer">
+          GPU Snapshot
+        </button>
+        <button type="button" data-preset-key="max_gpu" class="preset-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#E2E8F0] bg-white hover:border-[#76B900] text-slate-700 transition cursor-pointer">
+          FP32 Matrix Stress
+        </button>
+        <button type="button" data-preset-key="vram_burn" class="preset-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#E2E8F0] bg-white hover:border-[#76B900] text-slate-700 transition cursor-pointer">
+          VRAM Burn
+        </button>
+        <button type="button" data-preset-key="max_cpu" class="preset-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#E2E8F0] bg-white hover:border-[#76B900] text-slate-700 transition cursor-pointer">
+          CPU Stress
+        </button>
+        <button type="button" data-preset-key="custom" class="preset-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#E2E8F0] bg-white hover:border-[#76B900] text-slate-700 transition cursor-pointer">
+          Custom Script
+        </button>
+      </div>
+
+      <!-- Form & Spacious Code Editor -->
+      <form action="/api/v1/jobs" method="post" id="dispatch-form" class="space-y-4">
+        <input type="hidden" name="machine_id" id="form-machine-id" value="__all__" />
+        <input type="hidden" name="preset" id="form-preset" value="gpu_telemetry" />
+
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between text-xs text-slate-500">
+            <span class="font-medium">Python / PyTorch / CUDA Payload</span>
+            <span id="editor-line-count" class="font-mono tabular-nums">1 line</span>
+          </div>
+          <textarea
+            id="code-editor"
+            name="code"
+            spellcheck="false"
+            placeholder="# Write custom Python, PyTorch, or CUDA code to run on the target worker..."
+            class="w-full min-h-[280px] p-4 rounded-lg bg-slate-50 border border-[#E2E8F0] font-mono text-sm leading-6 text-slate-800 outline-none focus:bg-white focus:border-[#76B900] focus:ring-2 focus:ring-[#76B900]/20 transition resize-y"
+          >{default_editor_code}</textarea>
+        </div>
+
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <p id="target-summary" class="text-xs text-slate-500">
+            Dispatching to: <span class="font-mono font-semibold text-slate-800">All Nodes</span>
+          </p>
+          <button
+            type="submit"
+            class="bg-[#76B900] hover:bg-[#659F00] text-white font-semibold px-6 py-2.5 rounded-lg shadow-xs transition cursor-pointer"
+          >
+            Dispatch Job
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 5. Live Executions & Worker Output Section -->
+    <section class="space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-base font-semibold text-slate-900">Live Executions &amp; Worker Output</h2>
+        <span id="jobs-count-label" class="text-xs text-slate-500 tabular-nums">0 jobs</span>
+      </div>
+
+      <div class="bg-white border border-[#E2E8F0] rounded-xl shadow-xs overflow-hidden">
         <div class="overflow-x-auto">
           <table class="w-full text-left border-collapse">
             <thead>
-              <tr class="border-b border-[#1E293B] bg-[#07090C]/70 text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                <th class="py-3.5 px-4">Job ID</th>
-                <th class="py-3.5 px-4">Node</th>
-                <th class="py-3.5 px-4">Status</th>
-                <th class="py-3.5 px-4">Code / Preset</th>
-                <th class="py-3.5 px-4">Output / Telemetry</th>
-                <th class="py-3.5 px-4">Completed At</th>
+              <tr class="border-b border-[#E2E8F0] bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <th class="py-3.5 px-5">Job ID</th>
+                <th class="py-3.5 px-5">Target Node</th>
+                <th class="py-3.5 px-5">Status</th>
+                <th class="py-3.5 px-5">Preset / Code</th>
+                <th class="py-3.5 px-5">Worker Output / Telemetry</th>
+                <th class="py-3.5 px-5">Timestamp</th>
               </tr>
             </thead>
-            <tbody id="executions-body" class="divide-y divide-[#1E293B]/70 text-xs">
+            <tbody id="executions-body" class="divide-y divide-[#E2E8F0] text-sm">
               <tr>
-                <td colspan="6" class="py-8 px-4 text-center text-slate-500 font-mono">
-                  No jobs executed yet. Select a Target Node and dispatch a preset or custom script above.
+                <td colspan="6" class="py-10 px-5 text-center text-sm text-slate-500">
+                  No jobs dispatched yet. Choose a node and preset above to run your first job.
                 </td>
               </tr>
             </tbody>
@@ -703,6 +624,7 @@ def dashboard():
         "active_jobs": list(ACTIVE_JOBS.values()),
         "completed_jobs": COMPLETED_JOBS[:15],
     })};
+    const CUSTOM_STARTER = "import platform, psutil\\n\\nprint(f'Host: {{platform.node()}} | CPU: {{psutil.cpu_percent(interval=0.5)}}%')\\n";
 
     function esc(s) {{
       return String(s ?? "").replace(/[&<>"']/g, c => ({{
@@ -710,170 +632,291 @@ def dashboard():
       }}[c]));
     }}
 
-    function estimateTflops(p) {{
-      const gpu = String(p.gpu_name || "").toUpperCase();
-      const vramMb = Number(p.vram_total_mb || 0);
-      if (!gpu || gpu.includes("NO NVIDIA") || gpu.includes("CPU ONLY")) return 0.5;
-      const table = [
-        ["4090", 82.6], ["4080", 48.7], ["4070 TI", 40.1], ["4070", 29.1],
-        ["4060", 15.1], ["4050", 9.0], ["3090", 35.6], ["3080", 29.8],
-        ["3070", 20.3], ["3060", 12.7], ["A100", 19.5], ["H100", 67.0],
-        ["L4", 30.3], ["T4", 8.1]
-      ];
-      for (const [token, val] of table) {{
-        if (gpu.includes(token)) return val;
+    function fmtVramPair(usedMb, totalMb) {{
+      if (totalMb == null) return "N/A";
+      const total = Number(totalMb);
+      const used = usedMb != null ? Number(usedMb) : 0;
+      if (total >= 1024) {{
+        return `${{(used / 1024).toFixed(1)}} / ${{(total / 1024).toFixed(1)}} GB`;
       }}
-      if (vramMb > 0) return Math.max(4.0, Number(((vramMb / 1024) * 1.5).toFixed(1)));
-      return 8.0;
+      return `${{used.toFixed(0)}} / ${{total.toFixed(0)}} MB`;
     }}
 
-    function formatHeartbeatInfo(lastSeenIso, isBusy) {{
+    function fmtRamPair(usedGb, totalGb) {{
+      if (totalGb == null) return "N/A";
+      const total = Number(totalGb);
+      if (usedGb != null) {{
+        return `${{Number(usedGb).toFixed(1)}} / ${{total.toFixed(1)}} GB`;
+      }}
+      return `${{total.toFixed(1)}} GB total`;
+    }}
+
+    function getHeartbeatInfo(lastSeenIso, isBusy) {{
       const parsed = Date.parse(lastSeenIso);
       if (Number.isNaN(parsed)) {{
         return {{
           age: 9999,
-          label: "● STALE (unknown)",
-          cls: "bg-red-500/10 text-red-400 border border-red-500/30",
+          state: "stale",
+          text: "● Stale · unknown",
+          cls: "bg-red-50 text-red-700 border border-red-200",
         }};
       }}
       const age = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
       if (age <= 10) {{
-        const stateLabel = isBusy ? "BUSY" : "ACTIVE";
         return {{
           age,
-          label: `● ${{stateLabel}} (${{age}}s ago)`,
-          cls: "bg-[#00FF66]/10 text-[#00FF66] border border-[#00FF66]/30",
+          state: "live",
+          text: isBusy ? `● Busy · ${{age}}s ago` : `● Live · ${{age}}s ago`,
+          cls: "bg-[#76B900]/10 text-[#3F6212] border border-[#76B900]/30",
         }};
       }}
       if (age <= 45) {{
         return {{
           age,
-          label: `● IDLE (${{age}}s ago)`,
-          cls: "bg-amber-500/10 text-amber-300 border border-amber-500/30",
+          state: "idle",
+          text: `● Idle · ${{age}}s ago`,
+          cls: "bg-amber-50 text-amber-700 border border-amber-200",
         }};
       }}
       return {{
         age,
-        label: `● STALE (${{age}}s ago)`,
-        cls: "bg-red-500/10 text-red-400 border border-red-500/30",
+        state: "stale",
+        text: `● Stale · ${{age}}s ago`,
+        cls: "bg-red-50 text-red-700 border border-red-200",
       }};
     }}
 
-    function osTag(osStr) {{
-      const lower = String(osStr || "").toLowerCase();
-      if (lower.includes("win")) return "WIN";
-      if (lower.includes("darwin") || lower.includes("mac")) return "MAC";
-      if (lower.includes("linux")) return "LNX";
-      return "OS";
-    }}
+    function renderClusterOverview(providers) {{
+      const total = providers.length;
+      let liveCount = 0;
+      let idleCount = 0;
+      let staleCount = 0;
 
-    function formatGpuSpecLine(p) {{
-      const gpu = p.gpu_name || "Unknown GPU";
-      if (p.vram_total_mb != null) {{
-        const gb = (Number(p.vram_total_mb) / 1024).toFixed(1);
-        return `${{gpu}} | ${{gb}} GB VRAM`;
+      const gpuUtils = [];
+      let vramUsedSumMb = 0;
+      let vramTotalSumMb = 0;
+      let vramNodeCount = 0;
+
+      const cpuUtils = [];
+      let ramUsedSumGb = 0;
+      let ramTotalSumGb = 0;
+      let ramUsedCount = 0;
+
+      providers.forEach(p => {{
+        const hb = getHeartbeatInfo(p.last_seen, p.busy);
+        if (hb.state === "live") liveCount += 1;
+        else if (hb.state === "idle") idleCount += 1;
+        else staleCount += 1;
+
+        if (p.gpu_util_pct != null) gpuUtils.push(Number(p.gpu_util_pct));
+        if (p.vram_total_mb != null) {{
+          vramNodeCount += 1;
+          vramTotalSumMb += Number(p.vram_total_mb);
+          const used = p.vram_used_mb != null
+            ? Number(p.vram_used_mb)
+            : (p.vram_free_mb != null ? Math.max(0, Number(p.vram_total_mb) - Number(p.vram_free_mb)) : 0);
+          vramUsedSumMb += used;
+        }}
+
+        if (p.cpu_util_pct != null) cpuUtils.push(Number(p.cpu_util_pct));
+        if (p.ram_total_gb != null) ramTotalSumGb += Number(p.ram_total_gb);
+        if (p.ram_used_gb != null) {{
+          ramUsedCount += 1;
+          ramUsedSumGb += Number(p.ram_used_gb);
+        }}
+      }});
+
+      const onlineOrIdle = liveCount + idleCount;
+      document.getElementById("stat-nodes").textContent = `${{onlineOrIdle}} / ${{total}}`;
+      document.getElementById("stat-nodes-sub").textContent = total === 0
+        ? "Waiting for worker heartbeats"
+        : `${{liveCount}} live · ${{idleCount}} idle · ${{staleCount}} stale`;
+
+      if (gpuUtils.length > 0) {{
+        const avgGpu = gpuUtils.reduce((a, b) => a + b, 0) / gpuUtils.length;
+        document.getElementById("stat-gpu-load").textContent = `${{avgGpu.toFixed(1)}}%`;
+        document.getElementById("stat-gpu-bar").style.width = `${{Math.min(100, Math.max(0, avgGpu))}}%`;
+        document.getElementById("stat-gpu-count").textContent = `${{gpuUtils.length}} GPU${{gpuUtils.length === 1 ? "" : "s"}}`;
+      }} else {{
+        document.getElementById("stat-gpu-load").textContent = "N/A";
+        document.getElementById("stat-gpu-bar").style.width = "0%";
+        document.getElementById("stat-gpu-count").textContent = "0 reporting";
       }}
-      return `${{gpu}} | ${{p.ram_total_gb}} GB System RAM`;
-    }}
 
-    function formatVramFraction(p) {{
-      if (p.vram_total_mb == null) return "N/A";
-      const totalGb = Number(p.vram_total_mb) / 1024;
-      const freeMb = p.vram_free_mb != null ? Number(p.vram_free_mb) : null;
-      let usedMb = p.vram_used_mb != null ? Number(p.vram_used_mb) : null;
-      if (usedMb == null && freeMb != null) usedMb = Math.max(0, Number(p.vram_total_mb) - freeMb);
-      if (usedMb != null) {{
-        return `${{(usedMb / 1024).toFixed(1)}} / ${{totalGb.toFixed(1)}} GB`;
+      if (vramNodeCount > 0) {{
+        document.getElementById("stat-vram").textContent = fmtVramPair(vramUsedSumMb, vramTotalSumMb);
+        const vramPct = vramTotalSumMb > 0 ? (vramUsedSumMb / vramTotalSumMb * 100).toFixed(1) : "0.0";
+        document.getElementById("stat-vram-sub").textContent = `${{vramPct}}% allocated across ${{vramNodeCount}} GPU node${{vramNodeCount === 1 ? "" : "s"}}`;
+      }} else {{
+        document.getElementById("stat-vram").textContent = "N/A";
+        document.getElementById("stat-vram-sub").textContent = "No VRAM telemetry reported";
       }}
-      return `0.0 / ${{totalGb.toFixed(1)}} GB`;
+
+      if (total > 0) {{
+        const avgCpuText = cpuUtils.length > 0
+          ? `${{(cpuUtils.reduce((a, b) => a + b, 0) / cpuUtils.length).toFixed(1)}}% CPU`
+          : "CPU N/A";
+        document.getElementById("stat-cpu-ram").textContent = avgCpuText;
+        document.getElementById("stat-cpu-ram-sub").textContent = ramUsedCount === total
+          ? `RAM: ${{ramUsedSumGb.toFixed(1)}} / ${{ramTotalSumGb.toFixed(1)}} GB`
+          : `RAM Total: ${{ramTotalSumGb.toFixed(1)}} GB`;
+      }} else {{
+        document.getElementById("stat-cpu-ram").textContent = "N/A";
+        document.getElementById("stat-cpu-ram-sub").textContent = "RAM Used / Total";
+      }}
     }}
 
-    function sparklineSvg(utilPct, isOnline) {{
-      const load = Number.isFinite(Number(utilPct)) ? Math.min(100, Math.max(5, Number(utilPct))) : 12;
-      const amp = Math.max(3, Math.round((load / 100) * 12));
-      const mid = 14;
-      const strokeColor = isOnline ? "#00FF66" : "#475569";
-      const pts = [
-        `0,${{mid}}`,
-        `12,${{mid - Math.round(amp * 0.4)}}`,
-        `24,${{mid + Math.round(amp * 0.3)}}`,
-        `36,${{mid - Math.round(amp * 0.85)}}`,
-        `48,${{mid + Math.round(amp * 0.5)}}`,
-        `60,${{mid - amp}}`,
-        `72,${{mid + Math.round(amp * 0.4)}}`,
-        `84,${{mid - Math.round(amp * 0.65)}}`,
-        `96,${{mid}}`
-      ].join(" ");
-      return `
-        <svg viewBox="0 0 96 28" class="w-24 h-7 spark-anim shrink-0" fill="none">
-          <polyline points="${{pts}}" stroke="${{strokeColor}}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-      `;
+    function formatTempDisplay(p) {{
+      const hasGpuT = p.gpu_temp_c != null;
+      const hasCpuT = p.cpu_temp_c != null;
+      if (hasGpuT && hasCpuT) return `GPU ${{Number(p.gpu_temp_c).toFixed(0)}}°C · CPU ${{Number(p.cpu_temp_c).toFixed(0)}}°C`;
+      if (hasGpuT) return `${{Number(p.gpu_temp_c).toFixed(0)}}°C`;
+      if (hasCpuT) return `${{Number(p.cpu_temp_c).toFixed(0)}}°C`;
+      return "--°C";
     }}
 
-    function buildNodeCardHtml(p) {{
-      const hb = formatHeartbeatInfo(p.last_seen, p.busy);
-      const util = p.gpu_util_pct != null ? Number(p.gpu_util_pct) : (p.cpu_util_pct != null ? Number(p.cpu_util_pct) : 0);
-      const utilLabel = p.gpu_util_pct != null ? `${{Number(p.gpu_util_pct).toFixed(0)}}%` : (p.cpu_util_pct != null ? `${{Number(p.cpu_util_pct).toFixed(0)}}% CPU` : "0%");
-      const tempLabel = p.gpu_temp_c != null ? `${{Number(p.gpu_temp_c).toFixed(0)}}°C` : "--°C";
-      const powerLabel = p.gpu_power_w != null ? `${{Number(p.gpu_power_w).toFixed(0)}}W` : "--W";
-      const isSelected = document.getElementById("target-machine-select").value === p.machine_id;
-      const borderCls = isSelected ? "border-[#76B900]/80 shadow-[0_0_20px_rgba(118,185,0,0.14)]" : "border-[#1E293B]";
+    function getNodeMetrics(p) {{
+      const hb = getHeartbeatInfo(p.last_seen, p.busy);
+      const hasGpuLoad = p.gpu_util_pct != null;
+      const gpuLoadNum = hasGpuLoad ? Number(p.gpu_util_pct) : 0;
+      const gpuLoadText = hasGpuLoad ? `${{gpuLoadNum.toFixed(1)}}%` : "N/A";
 
-      return `
-        <div
-          data-machine-id="${{esc(p.machine_id)}}"
-          data-last-seen="${{esc(p.last_seen)}}"
-          data-busy="${{p.busy ? "1" : "0"}}"
-          onclick="selectTargetNode('${{esc(p.machine_id)}}')"
-          class="node-card cursor-pointer bg-[#131921]/80 backdrop-blur-md border ${{borderCls}} hover:border-[#76B900]/50 rounded-xl p-4 space-y-3 transition-all duration-200"
-        >
-          <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0">
+      const vramUsed = p.vram_used_mb != null
+        ? p.vram_used_mb
+        : (p.vram_total_mb != null && p.vram_free_mb != null ? Math.max(0, Number(p.vram_total_mb) - Number(p.vram_free_mb)) : null);
+      const vramText = fmtVramPair(vramUsed, p.vram_total_mb);
+
+      const cpuText = p.cpu_util_pct != null ? `${{Number(p.cpu_util_pct).toFixed(1)}}%` : "N/A";
+      const tempText = formatTempDisplay(p);
+      const ramText = fmtRamPair(p.ram_used_gb, p.ram_total_gb);
+      const powerText = p.gpu_power_w != null ? `${{Number(p.gpu_power_w).toFixed(1)}} W` : "--W";
+      return {{ hb, hasGpuLoad, gpuLoadNum, gpuLoadText, vramText, cpuText, tempText, ramText, powerText }};
+    }}
+
+    function createNodeCard(p) {{
+      const m = getNodeMetrics(p);
+      const selectedId = document.getElementById("target-machine-select").value;
+      const isSelected = selectedId === p.machine_id;
+      const cardHighlight = isSelected
+        ? "border-[#76B900] ring-2 ring-[#76B900]/20"
+        : "border-[#E2E8F0] hover:border-[#76B900]/60";
+
+      const card = document.createElement("div");
+      card.setAttribute("data-machine-id", p.machine_id);
+      card.setAttribute("data-last-seen", p.last_seen || "");
+      card.setAttribute("data-busy", p.busy ? "1" : "0");
+      card.className = `node-card flex flex-col justify-between h-full cursor-pointer bg-white border ${{cardHighlight}} rounded-xl p-6 shadow-xs transition space-y-4`;
+      card.innerHTML = `
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 space-y-1">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="font-mono font-bold text-sm text-white truncate">${{esc(p.machine_id)}}</span>
-                <span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-[#07090C] text-slate-300 border border-[#1E293B]">${{osTag(p.os)}}</span>
+                <h3 class="node-id font-mono font-bold text-sm text-slate-900 truncate">${{esc(p.machine_id)}}</h3>
+                <span class="node-os px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-600 border border-[#E2E8F0]">${{esc(p.os)}}</span>
               </div>
-              <p class="text-xs text-slate-400 mt-1 truncate">${{esc(formatGpuSpecLine(p))}}</p>
+              <p class="node-gpu text-xs text-slate-600 truncate">${{esc(p.gpu_name)}}</p>
+              <p class="node-cpu text-xs text-slate-400 truncate">${{esc(p.cpu)}}</p>
             </div>
-            <span class="hb-pill shrink-0 inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold ${{hb.cls}}">
-              ${{esc(hb.label)}}
+            <span class="hb-pill shrink-0 inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium tabular-nums ${{m.hb.cls}}">
+              ${{esc(m.hb.text)}}
             </span>
           </div>
 
-          <div class="space-y-1.5">
-            <div class="flex items-center justify-between text-[11px] font-mono">
-              <span class="text-slate-400">LOAD <span class="text-[#00FF66] font-semibold">${{esc(utilLabel)}}</span></span>
-              <span class="text-slate-400">VRAM <span class="text-slate-200">${{esc(formatVramFraction(p))}}</span></span>
+          <div class="grid grid-cols-2 gap-4 pt-4 border-t border-slate-100">
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between text-xs">
+                <span class="text-slate-500 font-medium">GPU Load</span>
+                <span class="node-gpu-load font-semibold text-slate-900 tabular-nums">${{esc(m.gpuLoadText)}}</span>
+              </div>
+              <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                <div class="node-gpu-bar h-full bg-[#76B900] transition-all duration-500" style="width: ${{m.hasGpuLoad ? Math.min(100, Math.max(0, m.gpuLoadNum)) : 0}}%"></div>
+              </div>
             </div>
-            <div class="w-full h-1.5 bg-[#07090C] rounded-full overflow-hidden border border-[#1E293B]/80">
-              <div
-                class="h-full bg-gradient-to-r from-[#76B900] to-[#00FF66] transition-all duration-500"
-                style="width: ${{Math.min(100, Math.max(2, util))}}%"
-              ></div>
-            </div>
-          </div>
 
-          <div class="flex items-center justify-between pt-1 border-t border-[#1E293B]/60 text-[11px] font-mono text-slate-400">
-            <div class="flex items-center gap-3">
-              <span>TEMP <strong class="text-slate-200">${{esc(tempLabel)}}</strong></span>
-              <span>PWR <strong class="text-slate-200">${{esc(powerLabel)}}</strong></span>
-              <span class="hidden sm:inline text-slate-500">${{esc(p.cpu)}}</span>
+            <div class="space-y-1">
+              <div class="text-xs text-slate-500 font-medium">VRAM</div>
+              <div class="node-vram text-sm font-semibold text-slate-900 tabular-nums">${{esc(m.vramText)}}</div>
             </div>
-            ${{sparklineSvg(util, hb.age <= 10)}}
+
+            <div class="space-y-1">
+              <div class="text-xs text-slate-500 font-medium">CPU Load &amp; Temp</div>
+              <div class="node-cpu-temp text-sm font-semibold text-slate-900 tabular-nums leading-snug">${{esc(m.cpuText)}} · ${{esc(m.tempText)}}</div>
+            </div>
+
+            <div class="space-y-1">
+              <div class="text-xs text-slate-500 font-medium">System RAM &amp; Power</div>
+              <div class="node-ram-power text-sm font-semibold text-slate-900 tabular-nums leading-snug">${{esc(m.ramText)}} · ${{esc(m.powerText)}}</div>
+            </div>
           </div>
-        </div>
       `;
+      return card;
     }}
 
-    function syncTargetMachineInputs(machineId) {{
-      document.querySelectorAll(".synced-machine-id").forEach(input => {{
-        input.value = machineId;
+    function updateNodeCardInPlace(card, p) {{
+      const m = getNodeMetrics(p);
+      card.setAttribute("data-last-seen", p.last_seen || "");
+      card.setAttribute("data-busy", p.busy ? "1" : "0");
+      card.querySelector(".node-os").textContent = p.os || "";
+      card.querySelector(".node-gpu").textContent = p.gpu_name || "";
+      card.querySelector(".node-cpu").textContent = p.cpu || "";
+      const pill = card.querySelector(".hb-pill");
+      pill.className = `hb-pill shrink-0 inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium tabular-nums ${{m.hb.cls}}`;
+      pill.textContent = m.hb.text;
+      card.querySelector(".node-gpu-load").textContent = m.gpuLoadText;
+      card.querySelector(".node-gpu-bar").style.width = `${{m.hasGpuLoad ? Math.min(100, Math.max(0, m.gpuLoadNum)) : 0}}%`;
+      card.querySelector(".node-vram").textContent = m.vramText;
+      card.querySelector(".node-cpu-temp").textContent = `${{m.cpuText}} · ${{m.tempText}}`;
+      card.querySelector(".node-ram-power").textContent = `${{m.ramText}} · ${{m.powerText}}`;
+    }}
+
+    function renderProvidersGrid(providers) {{
+      document.getElementById("nodes-badge").textContent = `${{providers.length}} registered`;
+      const grid = document.getElementById("providers-grid");
+      if (!providers || providers.length === 0) {{
+        grid.innerHTML = `
+          <div id="empty-providers-card" class="md:col-span-2 bg-white border border-[#E2E8F0] rounded-xl p-8 text-center space-y-2">
+            <div class="text-sm font-semibold text-slate-700">No worker nodes connected yet</div>
+            <p class="text-xs text-slate-500">
+              Run <code class="px-1.5 py-0.5 rounded bg-slate-100 border border-[#E2E8F0] text-slate-800 font-mono">python agent.py</code> on a machine to start reporting telemetry.
+            </p>
+          </div>
+        `;
+        return;
+      }}
+
+      const emptyCard = document.getElementById("empty-providers-card");
+      if (emptyCard) emptyCard.remove();
+
+      const existingMap = new Map();
+      Array.from(grid.querySelectorAll(".node-card")).forEach(card => {{
+        existingMap.set(card.getAttribute("data-machine-id"), card);
       }});
+      const incomingIds = new Set(providers.map(p => p.machine_id));
+      existingMap.forEach((card, id) => {{
+        if (!incomingIds.has(id)) card.remove();
+      }});
+
+      providers.forEach(p => {{
+        const existing = existingMap.get(p.machine_id);
+        if (existing) {{
+          updateNodeCardInPlace(existing, p);
+        }} else {{
+          grid.appendChild(createNodeCard(p));
+        }}
+      }});
+    }}
+
+    function syncTargetMachineUI(machineId) {{
+      document.getElementById("form-machine-id").value = machineId;
+      const summary = document.getElementById("target-summary");
+      const label = machineId === "__all__" ? "All Nodes" : machineId;
+      summary.innerHTML = `Dispatching to: <span class="font-mono font-semibold text-slate-800">${{esc(label)}}</span>`;
+
       document.querySelectorAll(".node-card").forEach(card => {{
-        const match = card.getAttribute("data-machine-id") === machineId;
-        card.classList.toggle("border-[#76B900]/80", match);
-        card.classList.toggle("border-[#1E293B]", !match);
+        const isMatch = card.getAttribute("data-machine-id") === machineId;
+        card.classList.toggle("border-[#76B900]", isMatch);
+        card.classList.toggle("ring-2", isMatch);
+        card.classList.toggle("ring-[#76B900]/20", isMatch);
+        card.classList.toggle("border-[#E2E8F0]", !isMatch);
       }});
     }}
 
@@ -881,97 +924,63 @@ def dashboard():
       const sel = document.getElementById("target-machine-select");
       if (Array.from(sel.options).some(o => o.value === machineId)) {{
         sel.value = machineId;
-        syncTargetMachineInputs(machineId);
+        syncTargetMachineUI(machineId);
       }}
     }}
 
-    let lastSelectSignature = "";
-
-    function syncNodeSelectOptions(providers) {{
+    let lastSelectSig = "";
+    function syncTargetDropdown(providers) {{
       const sel = document.getElementById("target-machine-select");
-      const signature = JSON.stringify(providers.map(p => [p.machine_id, p.gpu_name || ""]));
-      if (signature === lastSelectSignature) {{
-        syncTargetMachineInputs(sel.value || "__all__");
+      const sig = JSON.stringify(providers.map(p => [p.machine_id, p.gpu_name || ""]));
+      if (sig === lastSelectSig) {{
+        syncTargetMachineUI(sel.value || "__all__");
         return;
       }}
-      lastSelectSignature = signature;
-
+      lastSelectSig = sig;
       const prev = sel.value || "__all__";
-      const opts = ['<option value="__all__">All Available NVIDIA Nodes</option>'];
+      const opts = ['<option value="__all__">All Nodes</option>'];
       providers.forEach(p => {{
         opts.push(`<option value="${{esc(p.machine_id)}}">${{esc(p.machine_id)}} — ${{esc(p.gpu_name || "Worker")}}</option>`);
       }});
       sel.innerHTML = opts.join("");
-      if (Array.from(sel.options).some(o => o.value === prev)) {{
-        sel.value = prev;
-      }} else {{
-        sel.value = "__all__";
-      }}
-      syncTargetMachineInputs(sel.value);
+      sel.value = Array.from(sel.options).some(o => o.value === prev) ? prev : "__all__";
+      syncTargetMachineUI(sel.value);
     }}
 
-    function renderClusterBadges(providers, latencyMs) {{
-      const active = providers.filter(p => formatHeartbeatInfo(p.last_seen, p.busy).age <= 45).length;
-      const totalVramGb = providers.reduce((acc, p) => acc + (Number(p.vram_total_mb || 0) / 1024), 0);
-      const totalTflops = providers.reduce((acc, p) => acc + estimateTflops(p), 0);
-
-      document.getElementById("badge-active-nodes").textContent =
-        `${{active}} ACTIVE NODE${{active === 1 ? "" : "S"}}`;
-      document.getElementById("badge-total-compute").innerHTML =
-        `TOTAL COMPUTE: <span class="text-[#76B900] font-semibold">~${{totalTflops.toFixed(1)}} TFLOPS</span>`;
-      document.getElementById("badge-total-vram").innerHTML =
-        `TOTAL VRAM: <span class="text-white font-semibold">${{totalVramGb.toFixed(1)}} GB</span>`;
-      if (latencyMs != null) {{
-        document.getElementById("badge-latency").innerHTML =
-          `LATENCY: <span class="text-[#00FF66] font-semibold">~${{latencyMs}}ms</span>`;
-      }}
-      document.getElementById("nodes-count-sub").textContent = `${{providers.length}} registered`;
-    }}
-
-    function renderProviders(providers) {{
-      const container = document.getElementById("providers-list");
-      if (!providers || providers.length === 0) {{
-        container.innerHTML = `
-          <div id="no-providers-card" class="bg-[#131921]/80 backdrop-blur-md border border-[#1E293B] rounded-xl p-6 text-center space-y-2">
-            <div class="text-sm font-semibold text-slate-300">No providers connected yet</div>
-            <p class="text-xs text-slate-400">Waiting for worker agent heartbeat. Run <code class="px-1.5 py-0.5 rounded bg-[#07090C] text-[#76B900] border border-[#1E293B]">python agent.py</code> on a GPU node to join the mesh.</p>
-          </div>
-        `;
-        return;
-      }}
-      container.innerHTML = providers.map(buildNodeCardHtml).join("");
-    }}
-
-    function statusBadgeHtml(status) {{
-      const upper = String(status || "COMPLETED").toUpperCase();
+    function jobStatusBadge(status) {{
+      const s = String(status || "Completed");
+      const upper = s.toUpperCase();
       if (upper === "COMPLETED") {{
-        return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-[#00FF66]/10 text-[#00FF66] border border-[#00FF66]/30 shadow-[0_0_10px_rgba(0,255,102,0.12)]">● COMPLETED</span>`;
+        return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[#76B900]/10 text-[#3F6212] border border-[#76B900]/30">Completed</span>`;
       }}
       if (upper === "RUNNING" || upper === "DISPATCHED" || upper === "QUEUED") {{
-        return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-[#76B900]/15 text-[#76B900] border border-[#76B900]/40 animate-pulse">● ${{esc(upper)}}</span>`;
+        return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-sky-50 text-sky-700 border border-sky-200">${{esc(s)}}</span>`;
       }}
       if (upper === "TIMED OUT") {{
-        return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-amber-500/10 text-amber-300 border border-amber-500/30">● TIMED OUT</span>`;
+        return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200">Timed Out</span>`;
       }}
-      return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-red-500/10 text-red-400 border border-red-500/30">● ${{esc(upper)}}</span>`;
+      return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200">${{esc(s)}}</span>`;
     }}
 
-    function formatTimestamp(isoStr) {{
-      if (!isoStr) return "In Progress...";
+    function fmtTime(isoStr) {{
+      if (!isoStr) return "In progress";
       const d = new Date(isoStr);
       if (Number.isNaN(d.getTime())) return isoStr;
-      return d.toLocaleTimeString([], {{ hour12: false }}) + " UTC";
+      return d.toLocaleTimeString([], {{ hour12: false }});
     }}
 
     function renderExecutions(activeJobs, completedJobs) {{
-      const tbody = document.getElementById("executions-body");
       const active = activeJobs || [];
       const completed = completedJobs || [];
-      if (active.length === 0 && completed.length === 0) {{
+      const total = active.length + completed.length;
+      document.getElementById("jobs-count-label").textContent = `${{total}} job${{total === 1 ? "" : "s"}}`;
+
+      const tbody = document.getElementById("executions-body");
+      if (total === 0) {{
         tbody.innerHTML = `
           <tr>
-            <td colspan="6" class="py-8 px-4 text-center text-slate-500 font-mono">
-              No jobs executed yet. Select a Target Node and dispatch a preset or custom script above.
+            <td colspan="6" class="py-10 px-5 text-center text-sm text-slate-500">
+              No jobs dispatched yet. Choose a node and preset above to run your first job.
             </td>
           </tr>
         `;
@@ -981,36 +990,36 @@ def dashboard():
       const rows = [];
       active.forEach(j => {{
         rows.push(`
-          <tr class="bg-[#0D131A]/70 hover:bg-[#131921] transition">
-            <td class="py-3.5 px-4 font-mono font-bold text-[#76B900] align-top">#${{esc(j.job_id)}}</td>
-            <td class="py-3.5 px-4 font-mono text-slate-200 align-top whitespace-nowrap">${{esc(j.machine_id)}}</td>
-            <td class="py-3.5 px-4 align-top whitespace-nowrap">${{statusBadgeHtml(j.status || "RUNNING")}}</td>
-            <td class="py-3.5 px-4 align-top max-w-xs">
-              <div class="text-slate-300 font-semibold mb-1">${{esc(j.preset_label || "Compute Job")}}</div>
-              <pre class="font-mono text-[11px] text-slate-500 bg-[#07090C] border border-[#1E293B] rounded p-2 max-h-24 overflow-auto whitespace-pre-wrap">${{esc(j.code)}}</pre>
+          <tr class="bg-slate-50/70">
+            <td class="py-4 px-5 font-mono font-semibold text-slate-900 align-top tabular-nums">#${{esc(j.job_id)}}</td>
+            <td class="py-4 px-5 font-mono text-xs text-slate-700 align-top whitespace-nowrap">${{esc(j.machine_id)}}</td>
+            <td class="py-4 px-5 align-top whitespace-nowrap">${{jobStatusBadge(j.status || "Running")}}</td>
+            <td class="py-4 px-5 align-top max-w-xs">
+              <div class="text-xs font-semibold text-slate-800 mb-1">${{esc(j.preset_label || "Compute Job")}}</div>
+              <pre class="font-mono text-[11px] text-slate-500 bg-white border border-[#E2E8F0] rounded-md p-2 max-h-20 overflow-auto whitespace-pre-wrap">${{esc(j.code)}}</pre>
             </td>
-            <td class="py-3.5 px-4 align-top max-w-md">
-              <pre class="font-mono text-[11px] text-[#76B900] bg-[#07090C] border border-[#1E293B] rounded p-2.5 whitespace-pre-wrap">${{esc(j.progress_note || "Executing...")}}</pre>
+            <td class="py-4 px-5 align-top max-w-md">
+              <pre class="font-mono text-xs text-slate-700 bg-white border border-[#E2E8F0] rounded-lg p-3 whitespace-pre-wrap">${{esc(j.progress_note || "Executing...")}}</pre>
             </td>
-            <td class="py-3.5 px-4 font-mono text-slate-400 align-top whitespace-nowrap">Live</td>
+            <td class="py-4 px-5 font-mono text-xs text-slate-500 align-top whitespace-nowrap tabular-nums">Live</td>
           </tr>
         `);
       }});
 
       completed.forEach(j => {{
         rows.push(`
-          <tr class="hover:bg-[#1A222D]/40 transition">
-            <td class="py-3.5 px-4 font-mono font-bold text-slate-300 align-top">#${{esc(j.job_id)}}</td>
-            <td class="py-3.5 px-4 font-mono text-slate-200 align-top whitespace-nowrap">${{esc(j.machine_id)}}</td>
-            <td class="py-3.5 px-4 align-top whitespace-nowrap">${{statusBadgeHtml(j.status || "COMPLETED")}}</td>
-            <td class="py-3.5 px-4 align-top max-w-xs">
-              <div class="text-slate-300 font-semibold mb-1">${{esc(j.preset_label || "Compute Job")}}</div>
-              <pre class="font-mono text-[11px] text-slate-400 bg-[#07090C] border border-[#1E293B] rounded p-2 max-h-28 overflow-auto whitespace-pre-wrap">${{esc(j.code)}}</pre>
+          <tr class="hover:bg-slate-50/60 transition">
+            <td class="py-4 px-5 font-mono font-semibold text-slate-900 align-top tabular-nums">#${{esc(j.job_id)}}</td>
+            <td class="py-4 px-5 font-mono text-xs text-slate-700 align-top whitespace-nowrap">${{esc(j.machine_id)}}</td>
+            <td class="py-4 px-5 align-top whitespace-nowrap">${{jobStatusBadge(j.status || "Completed")}}</td>
+            <td class="py-4 px-5 align-top max-w-xs">
+              <div class="text-xs font-semibold text-slate-800 mb-1">${{esc(j.preset_label || "Compute Job")}}</div>
+              <pre class="font-mono text-[11px] text-slate-500 bg-slate-50 border border-[#E2E8F0] rounded-md p-2 max-h-24 overflow-auto whitespace-pre-wrap">${{esc(j.code)}}</pre>
             </td>
-            <td class="py-3.5 px-4 align-top max-w-lg">
-              <pre class="font-mono text-[11px] text-slate-200 bg-[#07090C] border border-[#1E293B] rounded p-2.5 max-h-40 overflow-auto whitespace-pre-wrap">${{esc(j.output)}}</pre>
+            <td class="py-4 px-5 align-top max-w-lg">
+              <pre class="font-mono text-xs text-slate-800 bg-slate-50 border border-[#E2E8F0] rounded-lg p-3 max-h-44 overflow-auto whitespace-pre-wrap">${{esc(j.output)}}</pre>
             </td>
-            <td class="py-3.5 px-4 font-mono text-slate-400 align-top whitespace-nowrap">${{esc(formatTimestamp(j.completed_at))}}</td>
+            <td class="py-4 px-5 font-mono text-xs text-slate-500 align-top whitespace-nowrap tabular-nums">${{esc(fmtTime(j.completed_at))}}</td>
           </tr>
         `);
       }});
@@ -1020,84 +1029,119 @@ def dashboard():
 
     function updateHeartbeatTickers() {{
       document.querySelectorAll(".node-card[data-last-seen]").forEach(card => {{
-        const hb = formatHeartbeatInfo(
+        const hb = getHeartbeatInfo(
           card.getAttribute("data-last-seen"),
           card.getAttribute("data-busy") === "1"
         );
         const pill = card.querySelector(".hb-pill");
         if (pill) {{
-          pill.className = `hb-pill shrink-0 inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold ${{hb.cls}}`;
-          pill.textContent = hb.label;
+          pill.className = `hb-pill shrink-0 inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium tabular-nums ${{hb.cls}}`;
+          pill.textContent = hb.text;
         }}
       }});
     }}
 
-    function updateEditorGutter() {{
-      const editor = document.getElementById("custom-code-editor");
-      const gutter = document.getElementById("editor-gutter");
-      if (!editor || !gutter) return;
-      const lines = editor.value.split("\\n").length;
-      let nums = "";
-      for (let i = 1; i <= lines; i++) nums += i + (i < lines ? "\\n" : "");
-      gutter.textContent = nums || "1";
-      gutter.scrollTop = editor.scrollTop;
+    function setActivePresetPill(presetKey) {{
+      document.querySelectorAll(".preset-btn").forEach(btn => {{
+        const active = btn.getAttribute("data-preset-key") === presetKey;
+        btn.className = active
+          ? "preset-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#76B900] bg-[#76B900]/10 text-[#3F6212] transition cursor-pointer"
+          : "preset-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#E2E8F0] bg-white hover:border-[#76B900] text-slate-700 transition cursor-pointer";
+      }});
+    }}
+
+    function updateLineCount() {{
+      const editor = document.getElementById("code-editor");
+      const trimmedTail = editor.value.replace(/\\n$/, "");
+      const count = trimmedTail ? trimmedTail.split("\\n").length : (editor.value ? 1 : 0);
+      document.getElementById("editor-line-count").textContent = `${{count}} line${{count === 1 ? "" : "s"}}`;
+    }}
+
+    function setPollStatus(ok) {{
+      const el = document.getElementById("poll-indicator");
+      if (!el) return;
+      el.innerHTML = ok
+        ? '<span class="w-2 h-2 rounded-full bg-[#76B900]"></span>Live · /api/v1/state'
+        : '<span class="w-2 h-2 rounded-full bg-amber-500"></span>Reconnecting...';
     }}
 
     async function refreshState() {{
-      const t0 = performance.now();
       try {{
         const res = await fetch("/api/v1/state");
-        if (!res.ok) return;
-        const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+        if (!res.ok) {{
+          setPollStatus(false);
+          return;
+        }}
         const data = await res.json();
         const providers = data.providers || [];
-        renderClusterBadges(providers, latencyMs);
-        renderProviders(providers);
-        syncNodeSelectOptions(providers);
+        renderClusterOverview(providers);
+        renderProvidersGrid(providers);
+        syncTargetDropdown(providers);
         renderExecutions(data.active_jobs || [], data.completed_jobs || []);
-      }} catch (_) {{}}
+        setPollStatus(true);
+      }} catch (_) {{
+        setPollStatus(false);
+      }}
     }}
 
-    // Bind interactive controls without disturbing textarea state on background polls
-    document.getElementById("target-machine-select").addEventListener("change", (e) => {{
-      syncTargetMachineInputs(e.target.value);
-    }});
-
-    document.getElementById("btn-custom-compute").addEventListener("click", () => {{
-      const editor = document.getElementById("custom-code-editor");
-      if (!editor.value.trim() && PRESETS.gpu_telemetry) {{
-        editor.value = PRESETS.gpu_telemetry.code;
-        updateEditorGutter();
+    document.getElementById("providers-grid").addEventListener("click", (e) => {{
+      const card = e.target.closest(".node-card");
+      if (card) {{
+        const id = card.getAttribute("data-machine-id");
+        if (id) selectTargetNode(id);
       }}
-      editor.focus();
-      editor.scrollIntoView({{ behavior: "smooth", block: "center" }});
     }});
 
-    document.querySelectorAll("[data-load-preset]").forEach(btn => {{
+    document.getElementById("target-machine-select").addEventListener("change", (e) => {{
+      syncTargetMachineUI(e.target.value);
+    }});
+
+    document.querySelectorAll(".preset-btn").forEach(btn => {{
       btn.addEventListener("click", () => {{
-        const key = btn.getAttribute("data-load-preset");
-        if (PRESETS[key]) {{
-          const editor = document.getElementById("custom-code-editor");
-          editor.value = PRESETS[key].code;
-          updateEditorGutter();
+        const key = btn.getAttribute("data-preset-key");
+        const editor = document.getElementById("code-editor");
+        const presetField = document.getElementById("form-preset");
+        setActivePresetPill(key);
+
+        if (key === "custom") {{
+          presetField.value = "";
+          if (!editor.value.trim() || Object.values(PRESETS).some(p => p.code.trim() === editor.value.trim())) {{
+            editor.value = CUSTOM_STARTER;
+          }}
+          updateLineCount();
           editor.focus();
+          return;
+        }}
+
+        if (PRESETS[key]) {{
+          editor.value = PRESETS[key].code;
+          presetField.value = key;
+          updateLineCount();
         }}
       }});
     }});
 
-    const editorEl = document.getElementById("custom-code-editor");
-    editorEl.addEventListener("input", updateEditorGutter);
-    editorEl.addEventListener("scroll", () => {{
-      const gutter = document.getElementById("editor-gutter");
-      if (gutter) gutter.scrollTop = editorEl.scrollTop;
+    document.getElementById("code-editor").addEventListener("input", () => {{
+      const editor = document.getElementById("code-editor");
+      const current = editor.value.trim();
+      let matchedKey = "";
+      for (const [key, info] of Object.entries(PRESETS)) {{
+        if (info.code.trim() === current) {{
+          matchedKey = key;
+          break;
+        }}
+      }}
+      document.getElementById("form-preset").value = matchedKey;
+      setActivePresetPill(matchedKey || "custom");
+      updateLineCount();
     }});
 
     // Initial render
-    renderClusterBadges(INITIAL_STATE.providers || [], null);
-    renderProviders(INITIAL_STATE.providers || []);
-    syncNodeSelectOptions(INITIAL_STATE.providers || []);
+    renderClusterOverview(INITIAL_STATE.providers || []);
+    renderProvidersGrid(INITIAL_STATE.providers || []);
+    syncTargetDropdown(INITIAL_STATE.providers || []);
     renderExecutions(INITIAL_STATE.active_jobs || [], INITIAL_STATE.completed_jobs || []);
-    updateEditorGutter();
+    updateLineCount();
 
     setInterval(updateHeartbeatTickers, 1000);
     setInterval(refreshState, 3000);
