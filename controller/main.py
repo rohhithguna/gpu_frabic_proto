@@ -327,6 +327,7 @@ def heartbeat(data: HeartbeatPayload):
                 job_to_send = PENDING_JOBS.pop(idx)
                 job_to_send["status"] = "Dispatched"
                 job_to_send["progress_note"] = "Dispatched to worker..."
+                job_to_send["dispatched_at"] = datetime.now(timezone.utc).isoformat()
                 ACTIVE_JOBS[job_to_send["job_id"]] = job_to_send
                 break
 
@@ -359,19 +360,36 @@ def create_job(
 @app.post("/api/v1/job-status")
 def job_status(payload: JobStatusPayload):
     if payload.job_id in ACTIVE_JOBS:
+        now_iso = datetime.now(timezone.utc).isoformat()
         ACTIVE_JOBS[payload.job_id]["status"] = payload.status
         ACTIVE_JOBS[payload.job_id]["progress_note"] = payload.progress_note
-        ACTIVE_JOBS[payload.job_id]["updated_at"] = datetime.now(timezone.utc).isoformat()
+        ACTIVE_JOBS[payload.job_id]["updated_at"] = now_iso
+        if payload.status == "Running" and "started_at" not in ACTIVE_JOBS[payload.job_id]:
+            ACTIVE_JOBS[payload.job_id]["started_at"] = now_iso
     return {"status": "ok"}
 
 
 @app.post("/api/v1/job-result")
 def job_result(result: JobResultPayload):
-    ACTIVE_JOBS.pop(result.job_id, None)
+    prior = ACTIVE_JOBS.pop(result.job_id, None) or {}
+    completed_dt = datetime.now(timezone.utc)
+    start_iso = prior.get("started_at") or prior.get("dispatched_at") or prior.get("created_at")
+    duration_sec: float | None = None
+    if start_iso:
+        try:
+            start_dt = datetime.fromisoformat(start_iso)
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=timezone.utc)
+            duration_sec = round(max(0.0, (completed_dt - start_dt).total_seconds()), 1)
+        except Exception:
+            duration_sec = None
+
     COMPLETED_JOBS.insert(0, {
         **result.model_dump(),
-        "preset_label": _preset_label_for_code(result.code),
-        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "preset_label": prior.get("preset_label") or _preset_label_for_code(result.code),
+        "started_at": start_iso,
+        "duration_sec": duration_sec,
+        "completed_at": completed_dt.isoformat(),
     })
     del COMPLETED_JOBS[MAX_COMPLETED_HISTORY:]
     return {"status": "received", "job_id": result.job_id}
@@ -587,31 +605,16 @@ def dashboard():
     <!-- 5. Live Executions & Worker Output Section -->
     <section class="space-y-4">
       <div class="flex items-center justify-between">
-        <h2 class="text-base font-semibold text-slate-900">Live Executions &amp; Worker Output</h2>
-        <span id="jobs-count-label" class="text-xs text-slate-500 tabular-nums">0 jobs</span>
+        <div>
+          <h2 class="text-base font-semibold text-slate-900">Live Executions &amp; Worker Output</h2>
+          <p class="text-xs text-slate-500">Execution timeline, extracted telemetry highlights, and full worker output</p>
+        </div>
+        <span id="jobs-count-label" class="text-xs font-medium text-slate-500 tabular-nums">0 jobs</span>
       </div>
 
-      <div class="bg-white border border-[#E2E8F0] rounded-xl shadow-xs overflow-hidden">
-        <div class="overflow-x-auto">
-          <table class="w-full text-left border-collapse">
-            <thead>
-              <tr class="border-b border-[#E2E8F0] bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                <th class="py-3.5 px-5">Job ID</th>
-                <th class="py-3.5 px-5">Target Node</th>
-                <th class="py-3.5 px-5">Status</th>
-                <th class="py-3.5 px-5">Preset / Code</th>
-                <th class="py-3.5 px-5">Worker Output / Telemetry</th>
-                <th class="py-3.5 px-5">Timestamp</th>
-              </tr>
-            </thead>
-            <tbody id="executions-body" class="divide-y divide-[#E2E8F0] text-sm">
-              <tr>
-                <td colspan="6" class="py-10 px-5 text-center text-sm text-slate-500">
-                  No jobs dispatched yet. Choose a node and preset above to run your first job.
-                </td>
-              </tr>
-            </tbody>
-          </table>
+      <div id="executions-list" class="space-y-4">
+        <div class="bg-white border border-[#E2E8F0] rounded-xl p-8 text-center text-sm text-slate-500">
+          No jobs dispatched yet. Choose a node and preset above to run your first job.
         </div>
       </div>
     </section>
@@ -969,62 +972,142 @@ def dashboard():
       return d.toLocaleTimeString([], {{ hour12: false }});
     }}
 
+    const openCodeJobIds = new Set();
+
+    function extractTelemetryChips(outputText) {{
+      const text = String(outputText || "");
+      if (!text) return [];
+      const chips = [];
+
+      const cpuMatch = text.match(/(?:CPU Load|Post-Load CPU)\\s*:\\s*([0-9]+(?:\\.[0-9]+)?%)/i);
+      if (cpuMatch) chips.push({{ label: "CPU", value: cpuMatch[1], accent: false }});
+
+      const ramMatch = text.match(/RAM\\s*:\\s*([0-9.]+\\s*\\/\\s*[0-9.]+\\s*GB(?:\\s*\\([^)]+\\))?)/i);
+      if (ramMatch) chips.push({{ label: "RAM", value: ramMatch[1], accent: false }});
+
+      const gpuUtilMatch = text.match(/(?:GPU Utilization\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*%|Util:\\s*([0-9]+(?:\\.[0-9]+)?%))/i);
+      if (gpuUtilMatch) {{
+        const val = gpuUtilMatch[1] ? `${{gpuUtilMatch[1]}}%` : gpuUtilMatch[2];
+        chips.push({{ label: "GPU", value: val, accent: true }});
+      }}
+
+      const vramMatch = text.match(/(?:VRAM Used\\/Total\\s*:\\s*([0-9.]+\\s*\\/\\s*[0-9.]+\\s*MiB(?:\\s*\\([^)]+\\))?)|VRAM\\s*:\\s*([0-9.]+\\/[0-9.]+\\s*MiB(?:\\s*\\([^)]+\\))?))/i);
+      if (vramMatch) chips.push({{ label: "VRAM", value: vramMatch[1] || vramMatch[2], accent: true }});
+
+      const tempMatch = text.match(/(?:Temperature\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*C|Temp:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*C)/i);
+      if (tempMatch) chips.push({{ label: "Temp", value: `${{tempMatch[1] || tempMatch[2]}}°C`, accent: false }});
+
+      const powerMatch = text.match(/(?:Power Draw\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*W|Power:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*W)/i);
+      if (powerMatch) chips.push({{ label: "Power", value: `${{powerMatch[1] || powerMatch[2]}} W`, accent: false }});
+
+      const computeMatch = text.match(/Compute Avg:\\s*([0-9.]+\\s*GFLOPS)|([0-9.]+\\s*Mops\\/s)/i);
+      if (computeMatch) chips.push({{ label: "Throughput", value: computeMatch[1] || computeMatch[2], accent: true }});
+
+      return chips;
+    }}
+
+    function formatDuration(j, isActive) {{
+      if (!isActive && j.duration_sec != null) {{
+        return `${{Number(j.duration_sec).toFixed(1)}}s`;
+      }}
+      const startIso = j.started_at || j.dispatched_at || j.created_at;
+      if (isActive && startIso) {{
+        const startMs = Date.parse(startIso);
+        if (!Number.isNaN(startMs)) {{
+          const secs = Math.max(0, (Date.now() - startMs) / 1000);
+          return `${{secs.toFixed(1)}}s`;
+        }}
+      }}
+      return "--";
+    }}
+
+    function renderTelemetryChipsHtml(chips) {{
+      if (!chips || chips.length === 0) return "";
+      return `
+        <div class="flex flex-wrap items-center gap-2">
+          ${{chips.map(c => c.accent
+            ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#76B900]/10 text-[#3F6212] border border-[#76B900]/30 tabular-nums"><span class="text-[#4D7C0F] font-semibold">${{esc(c.label)}}:</span> ${{esc(c.value)}}</span>`
+            : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-700 border border-[#E2E8F0] tabular-nums"><span class="text-slate-500 font-semibold">${{esc(c.label)}}:</span> ${{esc(c.value)}}</span>`
+          ).join("")}}
+        </div>
+      `;
+    }}
+
+    function buildExecutionCardHtml(j, isActive) {{
+      const jobId = j.job_id;
+      const status = j.status || (isActive ? "Running" : "Completed");
+      const duration = formatDuration(j, isActive);
+      const timestamp = isActive ? "In progress" : fmtTime(j.completed_at);
+      const outputText = isActive ? (j.progress_note || "Executing...") : (j.output || "(no output)");
+      const chips = isActive ? [] : extractTelemetryChips(outputText);
+      const codeLines = (j.code || "").replace(/\\n$/, "").split("\\n").length;
+      const isOpen = openCodeJobIds.has(String(jobId)) ? "open" : "";
+      const leftAccent = isActive
+        ? "border-l-4 border-l-sky-500"
+        : (String(status).toUpperCase() === "COMPLETED"
+            ? "border-l-4 border-l-[#76B900]"
+            : (String(status).toUpperCase() === "TIMED OUT" ? "border-l-4 border-l-amber-500" : "border-l-4 border-l-red-500"));
+
+      return `
+        <article class="bg-white border border-[#E2E8F0] ${{leftAccent}} rounded-xl p-5 shadow-xs space-y-3.5">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+            <div class="flex flex-wrap items-center gap-2.5">
+              <span class="font-mono font-bold text-sm text-slate-900 tabular-nums">#${{esc(jobId)}}</span>
+              <span class="px-2.5 py-0.5 rounded-md text-xs font-mono font-medium bg-slate-100 text-slate-700 border border-[#E2E8F0]">${{esc(j.machine_id)}}</span>
+              <span class="text-sm font-semibold text-slate-800">${{esc(j.preset_label || "Compute Job")}}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2.5 text-xs">
+              ${{jobStatusBadge(status)}}
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-md font-mono font-medium bg-slate-50 text-slate-600 border border-[#E2E8F0] tabular-nums" title="Execution duration">
+                ${{esc(duration)}}
+              </span>
+              <span class="font-mono text-slate-500 tabular-nums">${{esc(timestamp)}}</span>
+            </div>
+          </div>
+
+          ${{renderTelemetryChipsHtml(chips)}}
+
+          <pre class="bg-slate-50 border border-[#E2E8F0] rounded-lg p-4 font-mono text-xs sm:text-[13px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words">${{esc(outputText)}}</pre>
+
+          <details data-job-code-id="${{esc(jobId)}}" ${{isOpen}} class="group">
+            <summary class="cursor-pointer select-none inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-[#4D7C0F] transition">
+              <span>View dispatched code (${{codeLines}} line${{codeLines === 1 ? "" : "s"}})</span>
+            </summary>
+            <pre class="mt-2.5 bg-slate-50 border border-[#E2E8F0] rounded-lg p-3.5 font-mono text-xs leading-5 text-slate-700 whitespace-pre-wrap break-words">${{esc(j.code)}}</pre>
+          </details>
+        </article>
+      `;
+    }}
+
     function renderExecutions(activeJobs, completedJobs) {{
       const active = activeJobs || [];
       const completed = completedJobs || [];
       const total = active.length + completed.length;
       document.getElementById("jobs-count-label").textContent = `${{total}} job${{total === 1 ? "" : "s"}}`;
 
-      const tbody = document.getElementById("executions-body");
+      const list = document.getElementById("executions-list");
       if (total === 0) {{
-        tbody.innerHTML = `
-          <tr>
-            <td colspan="6" class="py-10 px-5 text-center text-sm text-slate-500">
-              No jobs dispatched yet. Choose a node and preset above to run your first job.
-            </td>
-          </tr>
+        list.innerHTML = `
+          <div class="bg-white border border-[#E2E8F0] rounded-xl p-8 text-center text-sm text-slate-500">
+            No jobs dispatched yet. Choose a node and preset above to run your first job.
+          </div>
         `;
         return;
       }}
 
-      const rows = [];
-      active.forEach(j => {{
-        rows.push(`
-          <tr class="bg-slate-50/70">
-            <td class="py-4 px-5 font-mono font-semibold text-slate-900 align-top tabular-nums">#${{esc(j.job_id)}}</td>
-            <td class="py-4 px-5 font-mono text-xs text-slate-700 align-top whitespace-nowrap">${{esc(j.machine_id)}}</td>
-            <td class="py-4 px-5 align-top whitespace-nowrap">${{jobStatusBadge(j.status || "Running")}}</td>
-            <td class="py-4 px-5 align-top max-w-xs">
-              <div class="text-xs font-semibold text-slate-800 mb-1">${{esc(j.preset_label || "Compute Job")}}</div>
-              <pre class="font-mono text-[11px] text-slate-500 bg-white border border-[#E2E8F0] rounded-md p-2 max-h-20 overflow-auto whitespace-pre-wrap">${{esc(j.code)}}</pre>
-            </td>
-            <td class="py-4 px-5 align-top max-w-md">
-              <pre class="font-mono text-xs text-slate-700 bg-white border border-[#E2E8F0] rounded-lg p-3 whitespace-pre-wrap">${{esc(j.progress_note || "Executing...")}}</pre>
-            </td>
-            <td class="py-4 px-5 font-mono text-xs text-slate-500 align-top whitespace-nowrap tabular-nums">Live</td>
-          </tr>
-        `);
-      }});
+      const cards = [
+        ...active.map(j => buildExecutionCardHtml(j, true)),
+        ...completed.map(j => buildExecutionCardHtml(j, false)),
+      ];
+      list.innerHTML = cards.join("");
 
-      completed.forEach(j => {{
-        rows.push(`
-          <tr class="hover:bg-slate-50/60 transition">
-            <td class="py-4 px-5 font-mono font-semibold text-slate-900 align-top tabular-nums">#${{esc(j.job_id)}}</td>
-            <td class="py-4 px-5 font-mono text-xs text-slate-700 align-top whitespace-nowrap">${{esc(j.machine_id)}}</td>
-            <td class="py-4 px-5 align-top whitespace-nowrap">${{jobStatusBadge(j.status || "Completed")}}</td>
-            <td class="py-4 px-5 align-top max-w-xs">
-              <div class="text-xs font-semibold text-slate-800 mb-1">${{esc(j.preset_label || "Compute Job")}}</div>
-              <pre class="font-mono text-[11px] text-slate-500 bg-slate-50 border border-[#E2E8F0] rounded-md p-2 max-h-24 overflow-auto whitespace-pre-wrap">${{esc(j.code)}}</pre>
-            </td>
-            <td class="py-4 px-5 align-top max-w-lg">
-              <pre class="font-mono text-xs text-slate-800 bg-slate-50 border border-[#E2E8F0] rounded-lg p-3 max-h-44 overflow-auto whitespace-pre-wrap">${{esc(j.output)}}</pre>
-            </td>
-            <td class="py-4 px-5 font-mono text-xs text-slate-500 align-top whitespace-nowrap tabular-nums">${{esc(fmtTime(j.completed_at))}}</td>
-          </tr>
-        `);
+      list.querySelectorAll("details[data-job-code-id]").forEach(det => {{
+        det.addEventListener("toggle", () => {{
+          const id = det.getAttribute("data-job-code-id");
+          if (det.open) openCodeJobIds.add(id);
+          else openCodeJobIds.delete(id);
+        }});
       }});
-
-      tbody.innerHTML = rows.join("");
     }}
 
     function updateHeartbeatTickers() {{
