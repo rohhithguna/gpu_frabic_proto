@@ -38,6 +38,12 @@ import threading
 import time
 import uuid
 
+for _pkg in ("requests", "psutil"):
+    try:
+        __import__(_pkg)
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", _pkg])
+
 import psutil
 import requests
 
