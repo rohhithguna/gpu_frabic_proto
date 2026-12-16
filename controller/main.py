@@ -1,11 +1,13 @@
 import html
 import json
 from datetime import datetime, timezone
-from fastapi import FastAPI, Form
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pathlib import Path
+from fastapi import FastAPI, Form, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="GPU Fabric Prototype Controller")
+AGENT_PY_PATH = Path(__file__).resolve().parent.parent / "agent.py"
 
 PROVIDERS: dict[str, dict] = {}
 PENDING_JOBS: list[dict] = []
@@ -241,6 +243,7 @@ class HeartbeatPayload(BaseModel):
     gpu_power_w: float | None = None
     cpu_util_pct: float | None = None
     cpu_temp_c: float | None = None
+    worker_type: str = "Python Worker"
     busy: bool = False
 
 
@@ -409,9 +412,371 @@ def get_state():
     })
 
 
+@app.get("/agent.py", response_class=PlainTextResponse)
+def serve_agent_script():
+    """Serve agent.py as plain text for one-line curl / irm execution."""
+    if not AGENT_PY_PATH.is_file():
+        raise HTTPException(status_code=404, detail="agent.py not found")
+    return PlainTextResponse(
+        content=AGENT_PY_PATH.read_text(encoding="utf-8"),
+        media_type="text/plain; charset=utf-8",
+    )
+
+
 def json_code_literal(data) -> str:
     """Safely serialize Python data into an inline JS literal."""
     return json.dumps(data).replace("</", "<\\/")
+
+
+def _browser_worker_js() -> str:
+    """Shared client-side Browser Worker engine for both / and /connect."""
+    return r"""
+(function () {
+  const STORAGE_KEY = "gpu_fabric_browser_node_id";
+
+  function detectOsLabel() {
+    const uad = navigator.userAgentData;
+    if (uad && uad.platform) return uad.platform;
+    const plat = navigator.platform || "";
+    const ua = navigator.userAgent || "";
+    if (/Win/i.test(plat) || /Windows/i.test(ua)) return "Windows";
+    if (/Mac/i.test(plat) || /Macintosh/i.test(ua)) return "macOS";
+    if (/Linux/i.test(plat) || /Linux/i.test(ua)) return "Linux";
+    return plat || "Browser";
+  }
+
+  function detectWebGLInfo() {
+    try {
+      const canvas = document.createElement("canvas");
+      const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+      if (!gl) {
+        return { renderer: "WebGL Unavailable", version: "N/A", maxTexture: 0 };
+      }
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      const renderer = dbg
+        ? (gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || gl.getParameter(gl.RENDERER))
+        : gl.getParameter(gl.RENDERER);
+      return {
+        renderer: String(renderer || "WebGL GPU"),
+        version: String(gl.getParameter(gl.VERSION) || "WebGL"),
+        maxTexture: Number(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0),
+      };
+    } catch (_) {
+      return { renderer: "WebGL Unavailable", version: "N/A", maxTexture: 0 };
+    }
+  }
+
+  function getOrCreateMachineId(osLabel) {
+    try {
+      const existing = sessionStorage.getItem(STORAGE_KEY);
+      if (existing) return existing;
+    } catch (_) {}
+    const slug = String(osLabel || "web").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "web";
+    const rand = Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0");
+    const id = `browser-${slug}-${rand}`;
+    try {
+      sessionStorage.setItem(STORAGE_KEY, id);
+    } catch (_) {}
+    return id;
+  }
+
+  function detectHardware() {
+    const osLabel = detectOsLabel();
+    const threads = typeof navigator.hardwareConcurrency === "number" ? navigator.hardwareConcurrency : null;
+    const cpu = threads ? `Browser CPU (${threads} Threads)` : "Browser CPU";
+    const memGb = typeof navigator.deviceMemory === "number" ? Number(navigator.deviceMemory) : 0;
+    const webgl = detectWebGLInfo();
+    const machineId = getOrCreateMachineId(osLabel);
+
+    return {
+      machine_id: machineId,
+      agent_url: `browser://${machineId}`,
+      os: `${osLabel} (Browser)`,
+      cpu,
+      ram_total_gb: memGb,
+      ram_used_gb: null,
+      ram_percent: null,
+      gpu_name: webgl.renderer,
+      vram_total_mb: null,
+      vram_free_mb: null,
+      vram_used_mb: null,
+      gpu_util_pct: null,
+      gpu_temp_c: null,
+      gpu_power_w: null,
+      cpu_util_pct: null,
+      cpu_temp_c: null,
+      worker_type: "Browser Worker",
+      _webgl: webgl,
+      _threads: threads,
+    };
+  }
+
+  function runCpuWebWorkerBurn(threads) {
+    const workerCount = Math.min(16, Math.max(1, threads || 4));
+    const workerSrc = `
+      self.onmessage = function(e) {
+        const end = performance.now() + e.data.durationMs;
+        let ops = 0;
+        let x = 1.0001;
+        while (performance.now() < end) {
+          for (let i = 0; i < 20000; i++) {
+            x = (x * 1.000001) % 99991.0;
+          }
+          ops += 20000;
+        }
+        self.postMessage(ops);
+      };
+    `;
+    const blob = new Blob([workerSrc], { type: "application/javascript" });
+    const url = URL.createObjectURL(blob);
+    const t0 = performance.now();
+
+    return new Promise((resolve) => {
+      let finished = 0;
+      let totalOps = 0;
+
+      const finishIfDone = () => {
+        if (finished >= workerCount) {
+          URL.revokeObjectURL(url);
+          const elapsedSec = Math.max(0.001, (performance.now() - t0) / 1000);
+          const mops = (totalOps / elapsedSec) / 1e6;
+          resolve(
+            `[Browser Worker] Multi-Thread Web Worker CPU Stress\n` +
+            `Threads: ${workerCount} | Elapsed: ${elapsedSec.toFixed(2)}s\n` +
+            `Completed ${totalOps.toLocaleString()} ops across ${workerCount} threads (${mops.toFixed(2)} Mops/s)`
+          );
+        }
+      };
+
+      for (let i = 0; i < workerCount; i++) {
+        try {
+          const w = new Worker(url);
+          w.onmessage = (ev) => {
+            totalOps += Number(ev.data || 0);
+            finished += 1;
+            w.terminate();
+            finishIfDone();
+          };
+          w.onerror = () => {
+            finished += 1;
+            w.terminate();
+            finishIfDone();
+          };
+          w.postMessage({ durationMs: 2000 });
+        } catch (_) {
+          finished += 1;
+          finishIfDone();
+        }
+      }
+    });
+  }
+
+  function runMatrixBenchmark(hw) {
+    const n = 256;
+    const a = new Float32Array(n * n);
+    const b = new Float32Array(n * n);
+    const c = new Float32Array(n * n);
+    for (let i = 0; i < a.length; i++) {
+      a[i] = (i % 97) * 0.01;
+      b[i] = (i % 89) * 0.01;
+    }
+
+    const rounds = [];
+    for (let r = 1; r <= 3; r++) {
+      const t0 = performance.now();
+      for (let i = 0; i < n; i++) {
+        for (let k = 0; k < n; k++) {
+          const aik = a[i * n + k];
+          for (let j = 0; j < n; j++) {
+            c[i * n + j] += aik * b[k * n + j];
+          }
+        }
+      }
+      const ms = Math.max(0.1, performance.now() - t0);
+      const gflops = (2 * Math.pow(n, 3)) / (ms / 1000) / 1e9;
+      rounds.push({ r, ms, gflops });
+    }
+    const avgGflops = rounds.reduce((acc, x) => acc + x.gflops, 0) / rounds.length;
+    const lines = [
+      `[Browser Worker] FP32 Matrix Benchmark + WebGL Probe`,
+      `WebGL GPU: ${hw.gpu_name}`,
+      ...rounds.map(x => `Round ${x.r}/3 | Matrix ${n}x${n} | ${x.ms.toFixed(1)} ms | ${x.gflops.toFixed(2)} GFLOPS`),
+      `Compute Avg: ${avgGflops.toFixed(2)} GFLOPS (JS Float32)`,
+    ];
+    return lines.join("\n");
+  }
+
+  function runWebGLTextureTest(hw) {
+    try {
+      const canvas = document.createElement("canvas");
+      const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+      if (!gl) {
+        return `[Browser Worker] WebGL unavailable on this browser.\nGPU: ${hw.gpu_name}`;
+      }
+      const side = 2048;
+      const rgbaBytes = side * side * 4;
+      const count = 4;
+      const textures = [];
+      const t0 = performance.now();
+      const buf = new Uint8Array(rgbaBytes);
+      for (let i = 0; i < count; i++) {
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, side, side, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        textures.push(tex);
+      }
+      gl.finish();
+      const ms = Math.max(0.1, performance.now() - t0);
+      textures.forEach(t => gl.deleteTexture(t));
+      const totalMb = (rgbaBytes * count) / (1024 * 1024);
+      return (
+        `[Browser Worker] Safe WebGL Texture Allocation Test\n` +
+        `WebGL GPU: ${hw.gpu_name}\n` +
+        `Allocated & released ${count}x ${side}x${side} RGBA textures (${totalMb.toFixed(0)} MiB) in ${ms.toFixed(1)} ms`
+      );
+    } catch (err) {
+      return `[Browser Worker] WebGL allocation error: ${err}`;
+    }
+  }
+
+  function buildBrowserTelemetrySnapshot(hw, note) {
+    const lines = [
+      `[Browser Worker] Live Browser Hardware Snapshot`,
+      `Machine ID     : ${hw.machine_id}`,
+      `Platform / OS  : ${hw.os}`,
+      `CPU Threads    : ${hw._threads || "Unavailable"}`,
+      `Device Memory  : ${hw.ram_total_gb > 0 ? hw.ram_total_gb + " GB (browser estimate)" : "Unavailable in this browser"}`,
+      `WebGL Renderer : ${hw.gpu_name}`,
+      `WebGL Version  : ${hw._webgl.version} (Max Texture: ${hw._webgl.maxTexture || "N/A"})`,
+    ];
+    if (performance && performance.memory) {
+      const usedMb = (performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(1);
+      const limitMb = (performance.memory.jsHeapSizeLimit / (1024 * 1024)).toFixed(0);
+      lines.push(`JS Heap        : ${usedMb} / ${limitMb} MB`);
+    }
+    if (navigator.connection && navigator.connection.effectiveType) {
+      lines.push(`Network        : ${navigator.connection.effectiveType} (RTT ~${navigator.connection.rtt ?? "--"} ms)`);
+    }
+    if (note) lines.push(note);
+    return lines.join("\n");
+  }
+
+  async function executeBrowserJob(job, hw) {
+    const label = String(job.preset_label || "").toLowerCase();
+    const code = String(job.code || "");
+    if (label.includes("cpu") || code.includes("burn_core")) {
+      return await runCpuWebWorkerBurn(hw._threads);
+    }
+    if (label.includes("matrix") || code.includes("torch.matmul")) {
+      return runMatrixBenchmark(hw);
+    }
+    if (label.includes("vram") || code.includes("mem_get_info")) {
+      return runWebGLTextureTest(hw);
+    }
+    if (label.includes("snapshot") || code.includes("nvidia-smi")) {
+      return buildBrowserTelemetrySnapshot(hw);
+    }
+    return buildBrowserTelemetrySnapshot(
+      hw,
+      "Note: Arbitrary Python scripts require terminal agent (curl / irm); reported live browser telemetry instead."
+    );
+  }
+
+  let timerId = null;
+  let running = false;
+  let busy = false;
+  let hbCount = 0;
+
+  async function sendJson(url, payload) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return res.ok ? await res.json() : null;
+  }
+
+  function start(callbacks = {}) {
+    if (running) return;
+    running = true;
+    hbCount = 0;
+
+    const tick = async () => {
+      if (!running) return;
+      const hw = detectHardware();
+      const { _webgl, _threads, ...payload } = hw;
+      payload.busy = busy;
+
+      try {
+        const resp = await sendJson("/api/v1/heartbeat", payload);
+        hbCount += 1;
+        callbacks.onHeartbeat?.({ machine_id: hw.machine_id, count: hbCount, hardware: hw });
+
+        if (resp && resp.job && !busy) {
+          busy = true;
+          const job = resp.job;
+          callbacks.onJobLog?.(`Running job #${job.job_id} (${job.preset_label || "Compute"})...`);
+          try {
+            await sendJson("/api/v1/job-status", {
+              job_id: job.job_id,
+              machine_id: hw.machine_id,
+              status: "Running",
+              progress_note: `Executing in browser (${hw.gpu_name})...`,
+            });
+            const output = await executeBrowserJob(job, hw);
+            await sendJson("/api/v1/job-status", {
+              job_id: job.job_id,
+              machine_id: hw.machine_id,
+              status: "Completed",
+              progress_note: "Browser workload finished",
+            });
+            await sendJson("/api/v1/job-result", {
+              job_id: job.job_id,
+              machine_id: hw.machine_id,
+              code: job.code || "",
+              status: "Completed",
+              output,
+            });
+            callbacks.onJobLog?.(`Completed job #${job.job_id}`, output);
+          } catch (err) {
+            await sendJson("/api/v1/job-result", {
+              job_id: job.job_id,
+              machine_id: hw.machine_id,
+              code: job.code || "",
+              status: "Failed",
+              output: `[Browser Worker Error] ${err}`,
+            });
+            callbacks.onJobLog?.(`Failed job #${job.job_id}: ${err}`);
+          } finally {
+            busy = false;
+          }
+        }
+      } catch (err) {
+        callbacks.onError?.(err);
+      }
+    };
+
+    tick();
+    timerId = setInterval(tick, 3000);
+  }
+
+  function stop() {
+    running = false;
+    busy = false;
+    if (timerId !== null) {
+      clearInterval(timerId);
+      timerId = null;
+    }
+  }
+
+  window.GpuFabricBrowserWorker = {
+    detectHardware,
+    start,
+    stop,
+    isRunning: () => running,
+  };
+})();
+"""
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -472,13 +837,79 @@ def dashboard():
         </div>
       </div>
 
-      <div class="flex items-center gap-2 text-xs text-slate-500">
+      <div class="flex flex-wrap items-center gap-2.5 text-xs text-slate-500">
+        <button
+          type="button"
+          id="btn-open-connect"
+          class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#76B900] hover:bg-[#659F00] text-white font-semibold shadow-xs transition cursor-pointer"
+        >
+          Connect This Laptop
+        </button>
         <span id="poll-indicator" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E2E8F0] font-medium text-slate-600 tabular-nums">
           <span class="w-2 h-2 rounded-full bg-[#76B900]"></span>
           Live · /api/v1/state
         </span>
       </div>
     </header>
+
+    <!-- Visitor Onboarding Modal (Two-Tier Connect Flow) -->
+    <div id="connect-modal" class="hidden fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white border border-[#E2E8F0] rounded-2xl max-w-2xl w-full p-6 shadow-xl space-y-6 max-h-[90vh] overflow-y-auto">
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <h2 class="text-lg font-bold text-slate-900">Connect Your Laptop to GPU Fabric</h2>
+            <p class="text-xs text-slate-500 mt-0.5">Choose instant zero-install browser mode or full native Python/CUDA mode</p>
+          </div>
+          <button type="button" id="btn-close-connect" class="px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-500 hover:text-slate-900 hover:bg-slate-100 cursor-pointer">✕</button>
+        </div>
+
+        <div class="space-y-4">
+          <div class="border border-[#76B900]/40 bg-[#76B900]/5 rounded-xl p-4 space-y-3">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <span class="text-xs font-bold uppercase tracking-wider text-[#3F6212]">Option 1 · Zero Install</span>
+                <h3 class="text-sm font-semibold text-slate-900">Join Directly From This Browser</h3>
+              </div>
+              <a href="/connect" class="text-xs font-semibold text-[#4D7C0F] hover:underline">Open /connect page ↗</a>
+            </div>
+            <p id="modal-browser-hw" class="text-xs font-mono text-slate-600 bg-white border border-[#E2E8F0] rounded-lg p-2.5">Detecting browser hardware...</p>
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <span id="modal-browser-status" class="text-xs font-mono text-slate-500">Not connected from browser</span>
+              <button
+                type="button"
+                id="btn-modal-browser-join"
+                class="px-4 py-2 rounded-lg bg-[#76B900] hover:bg-[#659F00] text-white text-xs font-semibold transition cursor-pointer"
+              >
+                Join Cluster (No Install)
+              </button>
+            </div>
+          </div>
+
+          <div class="border border-[#E2E8F0] bg-slate-50 rounded-xl p-4 space-y-3">
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Option 2 · Full Native Python / CUDA</span>
+              <h3 class="text-sm font-semibold text-slate-900">Run in Terminal (Supports PyTorch, nvidia-smi &amp; Multi-Core CPU)</h3>
+            </div>
+            <div class="space-y-2 text-xs">
+              <div>
+                <div class="text-slate-500 font-medium mb-1">macOS / Linux:</div>
+                <div class="flex items-center gap-2">
+                  <code id="cmd-unix-modal" class="flex-1 bg-white border border-[#E2E8F0] rounded-lg px-3 py-2 font-mono text-slate-800 overflow-x-auto whitespace-nowrap"></code>
+                  <button type="button" data-copy-target="cmd-unix-modal" class="copy-cmd-btn px-3 py-2 rounded-lg bg-white border border-[#E2E8F0] hover:border-[#76B900] text-slate-700 font-semibold cursor-pointer">Copy</button>
+                </div>
+              </div>
+              <div>
+                <div class="text-slate-500 font-medium mb-1">Windows (PowerShell):</div>
+                <div class="flex items-center gap-2">
+                  <code id="cmd-win-modal" class="flex-1 bg-white border border-[#E2E8F0] rounded-lg px-3 py-2 font-mono text-slate-800 overflow-x-auto whitespace-nowrap"></code>
+                  <button type="button" data-copy-target="cmd-win-modal" class="copy-cmd-btn px-3 py-2 rounded-lg bg-white border border-[#E2E8F0] hover:border-[#76B900] text-slate-700 font-semibold cursor-pointer">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- 2. Dynamic Cluster Overview Strip -->
     <section aria-label="Cluster Overview" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -647,7 +1078,7 @@ def dashboard():
     }}
 
     function fmtRamPair(usedGb, totalGb) {{
-      if (totalGb == null) return "N/A";
+      if (totalGb == null || Number(totalGb) <= 0) return "N/A";
       const total = Number(totalGb);
       if (usedGb != null) {{
         return `${{Number(usedGb).toFixed(1)}} / ${{total.toFixed(1)}} GB`;
@@ -704,6 +1135,7 @@ def dashboard():
       const cpuUtils = [];
       let ramUsedSumGb = 0;
       let ramTotalSumGb = 0;
+      let ramTotalCount = 0;
       let ramUsedCount = 0;
 
       providers.forEach(p => {{
@@ -723,7 +1155,10 @@ def dashboard():
         }}
 
         if (p.cpu_util_pct != null) cpuUtils.push(Number(p.cpu_util_pct));
-        if (p.ram_total_gb != null) ramTotalSumGb += Number(p.ram_total_gb);
+        if (p.ram_total_gb != null && Number(p.ram_total_gb) > 0) {{
+          ramTotalCount += 1;
+          ramTotalSumGb += Number(p.ram_total_gb);
+        }}
         if (p.ram_used_gb != null) {{
           ramUsedCount += 1;
           ramUsedSumGb += Number(p.ram_used_gb);
@@ -761,9 +1196,13 @@ def dashboard():
           ? `${{(cpuUtils.reduce((a, b) => a + b, 0) / cpuUtils.length).toFixed(1)}}% CPU`
           : "CPU N/A";
         document.getElementById("stat-cpu-ram").textContent = avgCpuText;
-        document.getElementById("stat-cpu-ram-sub").textContent = ramUsedCount === total
-          ? `RAM: ${{ramUsedSumGb.toFixed(1)}} / ${{ramTotalSumGb.toFixed(1)}} GB`
-          : `RAM Total: ${{ramTotalSumGb.toFixed(1)}} GB`;
+        if (ramTotalCount === 0) {{
+          document.getElementById("stat-cpu-ram-sub").textContent = "RAM N/A (browser / unreported)";
+        }} else {{
+          document.getElementById("stat-cpu-ram-sub").textContent = ramUsedCount === ramTotalCount
+            ? `RAM: ${{ramUsedSumGb.toFixed(1)}} / ${{ramTotalSumGb.toFixed(1)}} GB`
+            : `RAM Total: ${{ramTotalSumGb.toFixed(1)}} GB`;
+        }}
       }} else {{
         document.getElementById("stat-cpu-ram").textContent = "N/A";
         document.getElementById("stat-cpu-ram-sub").textContent = "RAM Used / Total";
@@ -810,12 +1249,18 @@ def dashboard():
       card.setAttribute("data-last-seen", p.last_seen || "");
       card.setAttribute("data-busy", p.busy ? "1" : "0");
       card.className = `node-card flex flex-col justify-between h-full cursor-pointer bg-white border ${{cardHighlight}} rounded-xl p-6 shadow-xs transition space-y-4`;
+      const isBrowser = p.worker_type === "Browser Worker";
+      const workerTag = isBrowser
+        ? '<span class="node-worker-type px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#76B900]/10 text-[#3F6212] border border-[#76B900]/30">Browser Worker</span>'
+        : '<span class="node-worker-type hidden"></span>';
+
       card.innerHTML = `
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0 space-y-1">
               <div class="flex items-center gap-2 flex-wrap">
                 <h3 class="node-id font-mono font-bold text-sm text-slate-900 truncate">${{esc(p.machine_id)}}</h3>
                 <span class="node-os px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-600 border border-[#E2E8F0]">${{esc(p.os)}}</span>
+                ${{workerTag}}
               </div>
               <p class="node-gpu text-xs text-slate-600 truncate">${{esc(p.gpu_name)}}</p>
               <p class="node-cpu text-xs text-slate-400 truncate">${{esc(p.cpu)}}</p>
@@ -860,6 +1305,16 @@ def dashboard():
       card.setAttribute("data-last-seen", p.last_seen || "");
       card.setAttribute("data-busy", p.busy ? "1" : "0");
       card.querySelector(".node-os").textContent = p.os || "";
+      const typeEl = card.querySelector(".node-worker-type");
+      if (typeEl) {{
+        if (p.worker_type === "Browser Worker") {{
+          typeEl.className = "node-worker-type px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#76B900]/10 text-[#3F6212] border border-[#76B900]/30";
+          typeEl.textContent = "Browser Worker";
+        }} else {{
+          typeEl.className = "node-worker-type hidden";
+          typeEl.textContent = "";
+        }}
+      }}
       card.querySelector(".node-gpu").textContent = p.gpu_name || "";
       card.querySelector(".node-cpu").textContent = p.cpu || "";
       const pill = card.querySelector(".hb-pill");
@@ -1229,6 +1684,237 @@ def dashboard():
     setInterval(updateHeartbeatTickers, 1000);
     setInterval(refreshState, 3000);
     refreshState();
+  </script>
+  <script>
+{_browser_worker_js()}
+  </script>
+  <script>
+    (function setupOnboardingModal() {{
+      const origin = window.location.origin;
+      const unixEl = document.getElementById("cmd-unix-modal");
+      const winEl = document.getElementById("cmd-win-modal");
+      if (unixEl) unixEl.textContent = `curl -sL ${{origin}}/agent.py | python3`;
+      if (winEl) winEl.textContent = `irm ${{origin}}/agent.py | python`;
+
+      const modal = document.getElementById("connect-modal");
+      document.getElementById("btn-open-connect")?.addEventListener("click", () => {{
+        modal.classList.remove("hidden");
+        const hw = window.GpuFabricBrowserWorker.detectHardware();
+        const ramStr = hw.ram_total_gb > 0 ? `${{hw.ram_total_gb}} GB RAM` : "RAM N/A";
+        document.getElementById("modal-browser-hw").textContent =
+          `${{hw.machine_id}} | ${{hw.os}} | ${{hw.cpu}} | ${{ramStr}} | ${{hw.gpu_name}}`;
+      }});
+      document.getElementById("btn-close-connect")?.addEventListener("click", () => modal.classList.add("hidden"));
+      modal?.addEventListener("click", (e) => {{
+        if (e.target === modal) modal.classList.add("hidden");
+      }});
+
+      document.querySelectorAll(".copy-cmd-btn").forEach(btn => {{
+        btn.addEventListener("click", async () => {{
+          const target = document.getElementById(btn.getAttribute("data-copy-target"));
+          if (!target) return;
+          try {{
+            await navigator.clipboard.writeText(target.textContent);
+            const orig = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => (btn.textContent = orig), 1500);
+          }} catch (_) {{}}
+        }});
+      }});
+
+      const joinBtn = document.getElementById("btn-modal-browser-join");
+      const statusEl = document.getElementById("modal-browser-status");
+      joinBtn?.addEventListener("click", () => {{
+        if (window.GpuFabricBrowserWorker.isRunning()) {{
+          window.GpuFabricBrowserWorker.stop();
+          joinBtn.textContent = "Join Cluster (No Install)";
+          joinBtn.className = "px-4 py-2 rounded-lg bg-[#76B900] hover:bg-[#659F00] text-white text-xs font-semibold transition cursor-pointer";
+          statusEl.textContent = "Disconnected browser worker";
+        }} else {{
+          window.GpuFabricBrowserWorker.start({{
+            onHeartbeat: (info) => {{
+              statusEl.textContent = `Connected as ${{info.machine_id}} · Heartbeat #${{info.count}}`;
+              refreshState();
+            }},
+            onJobLog: (msg) => {{
+              statusEl.textContent = msg;
+              refreshState();
+            }},
+          }});
+          joinBtn.textContent = "Disconnect Browser Worker";
+          joinBtn.className = "px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold transition cursor-pointer";
+        }}
+      }});
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+
+
+@app.get("/connect", response_class=HTMLResponse)
+def connect_page():
+    """Dedicated frictionless expo onboarding view (CLI one-liner + Zero-Install Browser Worker)."""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Connect Laptop — GPU Fabric</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body {{
+      background-color: #F8FAFC;
+      color: #0F172A;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }}
+    .tabular-nums {{ font-variant-numeric: tabular-nums; }}
+  </style>
+</head>
+<body class="min-h-screen bg-[#F8FAFC] text-slate-900 antialiased">
+  <div class="max-w-3xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+    <div class="flex items-center justify-between gap-4">
+      <a href="/" class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#4D7C0F] transition">
+        ← Back to Cluster Dashboard
+      </a>
+      <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-[#76B900]/10 text-[#4D7C0F] border border-[#76B900]/30">
+        Expo Visitor Onboarding
+      </span>
+    </div>
+
+    <div class="space-y-1">
+      <h1 class="text-2xl font-bold tracking-tight text-slate-900">Connect Your Laptop to GPU Fabric</h1>
+      <p class="text-sm text-slate-500">Join immediately from your browser with zero install, or paste one terminal line for full Python &amp; CUDA execution.</p>
+    </div>
+
+    <!-- Tier 2: Zero-Install Browser Worker -->
+    <section class="bg-white border border-[#76B900]/50 rounded-2xl p-6 shadow-xs space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <span class="text-xs font-bold uppercase tracking-wider text-[#3F6212]">Option 1 · Zero Install</span>
+          <h2 class="text-lg font-semibold text-slate-900">Join From This Browser</h2>
+          <p class="text-xs text-slate-500">Reports real CPU threads, browser RAM (where supported), and WebGL GPU model every 3s.</p>
+        </div>
+        <button
+          type="button"
+          id="btn-join-browser"
+          class="px-5 py-2.5 rounded-lg bg-[#76B900] hover:bg-[#659F00] text-white text-sm font-semibold shadow-xs transition cursor-pointer shrink-0"
+        >
+          Join Cluster (No Install)
+        </button>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 border border-[#E2E8F0] rounded-xl p-4 text-xs">
+        <div>
+          <div class="text-slate-500 font-medium">Machine ID</div>
+          <div id="hw-id" class="font-mono font-semibold text-slate-900 mt-0.5">--</div>
+        </div>
+        <div>
+          <div class="text-slate-500 font-medium">Status</div>
+          <div id="browser-status" class="font-mono font-semibold text-slate-600 mt-0.5 tabular-nums">Idle (click Join Cluster to start)</div>
+        </div>
+        <div>
+          <div class="text-slate-500 font-medium">CPU &amp; Memory</div>
+          <div id="hw-cpu-ram" class="font-semibold text-slate-800 mt-0.5 tabular-nums">--</div>
+        </div>
+        <div>
+          <div class="text-slate-500 font-medium">Detected WebGL GPU</div>
+          <div id="hw-gpu" class="font-semibold text-slate-800 mt-0.5 truncate">--</div>
+        </div>
+      </div>
+
+      <div class="space-y-1.5">
+        <div class="text-xs font-medium text-slate-500">Browser Worker Log</div>
+        <pre id="browser-log" class="bg-slate-50 border border-[#E2E8F0] rounded-lg p-3.5 font-mono text-xs text-slate-700 whitespace-pre-wrap min-h-[84px]">Waiting to join cluster...</pre>
+      </div>
+    </section>
+
+    <!-- Tier 1: One-Line Terminal Agent -->
+    <section class="bg-white border border-[#E2E8F0] rounded-2xl p-6 shadow-xs space-y-4">
+      <div>
+        <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Option 2 · Full Python / CUDA Worker</span>
+        <h2 class="text-base font-semibold text-slate-900">One-Line Terminal Connect (<code class="font-mono text-xs">/agent.py</code>)</h2>
+        <p class="text-xs text-slate-500">Auto-installs <code class="font-mono">requests</code> + <code class="font-mono">psutil</code> and unlocks full PyTorch CUDA, <code class="font-mono">nvidia-smi</code>, and multi-core Python execution.</p>
+      </div>
+
+      <div class="space-y-3 text-xs">
+        <div>
+          <div class="font-medium text-slate-600 mb-1">macOS / Linux</div>
+          <div class="flex items-center gap-2">
+            <code id="cmd-unix" class="flex-1 bg-slate-50 border border-[#E2E8F0] rounded-lg px-3 py-2.5 font-mono text-slate-800 overflow-x-auto whitespace-nowrap"></code>
+            <button type="button" data-copy="cmd-unix" class="copy-btn px-3.5 py-2.5 rounded-lg bg-white border border-[#E2E8F0] hover:border-[#76B900] font-semibold text-slate-700 cursor-pointer">Copy</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="font-medium text-slate-600 mb-1">Windows (PowerShell)</div>
+          <div class="flex items-center gap-2">
+            <code id="cmd-win" class="flex-1 bg-slate-50 border border-[#E2E8F0] rounded-lg px-3 py-2.5 font-mono text-slate-800 overflow-x-auto whitespace-nowrap"></code>
+            <button type="button" data-copy="cmd-win" class="copy-btn px-3.5 py-2.5 rounded-lg bg-white border border-[#E2E8F0] hover:border-[#76B900] font-semibold text-slate-700 cursor-pointer">Copy</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+{_browser_worker_js()}
+  </script>
+  <script>
+    const origin = window.location.origin;
+    document.getElementById("cmd-unix").textContent = `curl -sL ${{origin}}/agent.py | python3`;
+    document.getElementById("cmd-win").textContent = `irm ${{origin}}/agent.py | python`;
+
+    const hw = window.GpuFabricBrowserWorker.detectHardware();
+    document.getElementById("hw-id").textContent = hw.machine_id;
+    document.getElementById("hw-cpu-ram").textContent =
+      `${{hw.cpu}} · ${{hw.ram_total_gb > 0 ? hw.ram_total_gb + " GB RAM" : "RAM N/A"}}`;
+    document.getElementById("hw-gpu").textContent = hw.gpu_name;
+
+    document.querySelectorAll(".copy-btn").forEach(btn => {{
+      btn.addEventListener("click", async () => {{
+        const el = document.getElementById(btn.getAttribute("data-copy"));
+        if (!el) return;
+        try {{
+          await navigator.clipboard.writeText(el.textContent);
+          const orig = btn.textContent;
+          btn.textContent = "Copied!";
+          setTimeout(() => (btn.textContent = orig), 1500);
+        }} catch (_) {{}}
+      }});
+    }});
+
+    const joinBtn = document.getElementById("btn-join-browser");
+    const statusEl = document.getElementById("browser-status");
+    const logEl = document.getElementById("browser-log");
+
+    joinBtn.addEventListener("click", () => {{
+      if (window.GpuFabricBrowserWorker.isRunning()) {{
+        window.GpuFabricBrowserWorker.stop();
+        joinBtn.textContent = "Join Cluster (No Install)";
+        joinBtn.className = "px-5 py-2.5 rounded-lg bg-[#76B900] hover:bg-[#659F00] text-white text-sm font-semibold shadow-xs transition cursor-pointer shrink-0";
+        statusEl.textContent = "Disconnected";
+        statusEl.className = "font-mono font-semibold text-slate-600 mt-0.5 tabular-nums";
+      }} else {{
+        logEl.textContent = `Joining cluster as ${{hw.machine_id}}...\\nKeep this tab open to stay Online on the dashboard.`;
+        window.GpuFabricBrowserWorker.start({{
+          onHeartbeat: (info) => {{
+            statusEl.textContent = `● Live · Heartbeat #${{info.count}}`;
+            statusEl.className = "font-mono font-semibold text-[#3F6212] mt-0.5 tabular-nums";
+          }},
+          onJobLog: (msg, output) => {{
+            logEl.textContent = output ? `${{msg}}\\n\\n${{output}}` : msg;
+          }},
+          onError: (err) => {{
+            statusEl.textContent = `Reconnecting (${{err}})`;
+            statusEl.className = "font-mono font-semibold text-amber-700 mt-0.5";
+          }},
+        }});
+        joinBtn.textContent = "Disconnect Browser Worker";
+        joinBtn.className = "px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold shadow-xs transition cursor-pointer shrink-0";
+      }}
+    }});
   </script>
 </body>
 </html>
