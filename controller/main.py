@@ -310,8 +310,8 @@ def compute_heartbeat_status(last_seen_iso: str, busy: bool = False) -> tuple[in
     except Exception:
         return (9999, "Stale · unknown", "hb-stale")
 
-    live_limit = 60 if busy else 20
-    idle_limit = 120 if busy else 90
+    live_limit = 120 if busy else 30
+    idle_limit = 300 if busy else 180
     if age <= live_limit:
         return (age, f"Live · {age}s ago", "hb-online")
     if age <= idle_limit:
@@ -730,7 +730,7 @@ def _browser_worker_js() -> str:
   let busy = false;
   let hbCount = 0;
 
-  async function sendJson(url, payload, timeoutMs = 30000) {
+  async function sendJson(url, payload, timeoutMs = 60000) {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
@@ -786,7 +786,7 @@ def _browser_worker_js() -> str:
               code: job.code || "",
               status: "Completed",
               output,
-            }, 60000);
+            }, 120000);
             callbacks.onJobLog?.(`Completed job #${job.job_id}`, output);
           } catch (err) {
             await sendJson("/api/v1/job-result", {
@@ -795,7 +795,7 @@ def _browser_worker_js() -> str:
               code: job.code || "",
               status: "Failed",
               output: `[Browser Worker Error] ${err}`,
-            }, 60000);
+            }, 120000);
             callbacks.onJobLog?.(`Failed job #${job.job_id}: ${err}`);
           } finally {
             busy = false;
@@ -1147,8 +1147,8 @@ def dashboard():
         }};
       }}
       const age = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
-      const liveLimit = isBusy ? 60 : 20;
-      const idleLimit = isBusy ? 120 : 90;
+      const liveLimit = isBusy ? 120 : 30;
+      const idleLimit = isBusy ? 300 : 180;
       if (age <= liveLimit) {{
         return {{
           age,

@@ -15,7 +15,7 @@ Quick Setup for Friends (Windows / macOS / Linux):
   Optional overrides (CLI flags or environment variables):
     --machine-id alice-rtx4090            (or env MACHINE_ID=alice-rtx4090)
     --controller-url https://...          (or env CONTROLLER_URL=https://...)
-    --exec-timeout 300                    (or env JOB_TIMEOUT=300 / EXEC_TIMEOUT_SECONDS=300)
+    --exec-timeout 900                    (or env JOB_TIMEOUT=900 / EXEC_TIMEOUT_SECONDS=900)
     --heartbeat-interval 3                (or env HEARTBEAT_INTERVAL=3)
 """
 
@@ -57,7 +57,7 @@ def _bootstrap_packages(packages: tuple[str, ...]) -> None:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=120,
+                timeout=300,
             )
 
         base_cmd = [
@@ -70,7 +70,7 @@ def _bootstrap_packages(packages: tuple[str, ...]) -> None:
             *missing,
         ]
         print(f"[bootstrap] Installing missing dependencies: {', '.join(missing)}", flush=True)
-        res = subprocess.run(base_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
+        res = subprocess.run(base_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
         if res.returncode != 0:
             err_text = (res.stderr or res.stdout or "").lower()
             if "externally-managed-environment" in err_text or "pep 668" in err_text:
@@ -80,7 +80,7 @@ def _bootstrap_packages(packages: tuple[str, ...]) -> None:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
-                    timeout=180,
+                    timeout=600,
                 )
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
@@ -107,9 +107,9 @@ except Exception as exc:
 
 DEFAULT_CONTROLLER_URL = "https://gpu-frabic-proto.onrender.com"
 DEFAULT_HEARTBEAT_INTERVAL = 3.0
-DEFAULT_EXEC_TIMEOUT = 300
-DEFAULT_HTTP_TIMEOUT = 30.0
-DEFAULT_RESULT_TIMEOUT = 60.0
+DEFAULT_EXEC_TIMEOUT = 900
+DEFAULT_HTTP_TIMEOUT = 60.0
+DEFAULT_RESULT_TIMEOUT = 120.0
 MAX_OUTPUT_CHARS = 32_000
 
 _CACHED_CPU_NAME: str | None = None
