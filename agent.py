@@ -1,27 +1,4 @@
-"""
-GPU Fabric Prototype — Worker Agent (agent.py)
-==============================================
 
-Quick Setup for Friends (Windows / macOS / Linux):
-  1. Make sure Python 3.10+ is installed:
-       python --version   (or python3 --version)
-
-  2. Install lightweight worker dependencies:
-       pip install requests psutil
-
-  3. Run the worker against the hosted controller:
-       python agent.py
-
-  Optional overrides (CLI flags or environment variables):
-    --machine-id alice-rtx4090            (or env MACHINE_ID=alice-rtx4090)
-    --controller-url https://...          (or env CONTROLLER_URL=https://...)
-    --exec-timeout 45                     (or env EXEC_TIMEOUT_SECONDS=45)
-    --heartbeat-interval 3                (or env HEARTBEAT_INTERVAL=3)
-
-  By default, MACHINE_ID is auto-generated from your sanitized hostname plus
-  a short MAC + random suffix so multiple friends (even with identical hostnames)
-  never collide on the controller dashboard.
-"""
 
 from __future__ import annotations
 
