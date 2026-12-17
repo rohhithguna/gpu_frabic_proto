@@ -1,8 +1,32 @@
+"""
+GPU Fabric Prototype — Worker Agent (agent.py)
+==============================================
 
+Quick Setup for Friends (Windows / macOS / Linux):
+  1. Make sure Python 3.10+ is installed:
+       python --version   (or python3 --version)
+
+  2. Run directly (auto-bootstraps requests & psutil, with stdlib fallbacks):
+       python agent.py
+     Or one-line remote run:
+       macOS / Linux        : curl -sL https://gpu-frabic-proto.onrender.com/agent.py | python3
+       Windows (PowerShell) : irm https://gpu-frabic-proto.onrender.com/agent.py | python
+
+  Optional overrides (CLI flags or environment variables):
+    --machine-id alice-rtx4090            (or env MACHINE_ID=alice-rtx4090)
+    --controller-url https://...          (or env CONTROLLER_URL=https://...)
+    --exec-timeout 45                     (or env EXEC_TIMEOUT_SECONDS=45)
+    --heartbeat-interval 3                (or env HEARTBEAT_INTERVAL=3)
+"""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
+import importlib
+import importlib.util
+import json
 import os
 import platform
 import re
@@ -13,16 +37,73 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 
-for _pkg in ("requests", "psutil"):
-    try:
-        __import__(_pkg)
-    except ImportError:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", _pkg])
+REQUIRED_PACKAGES = ("requests", "psutil")
 
-import psutil
-import requests
+
+def _bootstrap_packages(packages: tuple[str, ...]) -> None:
+    """Install missing worker dependencies cleanly, handling PEP 668 and missing pip."""
+    try:
+        missing = [pkg for pkg in packages if importlib.util.find_spec(pkg) is None]
+        if not missing:
+            return
+
+        if importlib.util.find_spec("pip") is None:
+            print("[bootstrap] pip not found; attempting ensurepip...", flush=True)
+            subprocess.run(
+                [sys.executable, "-m", "ensurepip", "--upgrade"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+            )
+
+        base_cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            *missing,
+        ]
+        print(f"[bootstrap] Installing missing dependencies: {', '.join(missing)}", flush=True)
+        res = subprocess.run(base_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
+        if res.returncode != 0:
+            err_text = (res.stderr or res.stdout or "").lower()
+            if "externally-managed-environment" in err_text or "pep 668" in err_text:
+                print("[bootstrap] PEP 668 environment detected; retrying with --break-system-packages...", flush=True)
+                res = subprocess.run(
+                    [*base_cmd, "--break-system-packages"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=180,
+                )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+                print(f"[warn] Dependency bootstrap failed ({detail}); using stdlib fallbacks where needed.", flush=True)
+
+        importlib.invalidate_caches()
+    except Exception as exc:
+        print(f"[warn] Dependency bootstrap warning ({exc}); continuing with stdlib fallbacks.", flush=True)
+
+
+_bootstrap_packages(REQUIRED_PACKAGES)
+
+try:
+    import psutil  # type: ignore
+except Exception as exc:
+    print(f"[warn] psutil unavailable ({exc}); using standard library host telemetry fallback.", flush=True)
+    psutil = None
+
+try:
+    import requests  # type: ignore
+except Exception as exc:
+    print(f"[warn] requests unavailable ({exc}); using standard library urllib.request fallback.", flush=True)
+    requests = None
 
 DEFAULT_CONTROLLER_URL = "https://gpu-frabic-proto.onrender.com"
 DEFAULT_HEARTBEAT_INTERVAL = 3.0
@@ -124,7 +205,7 @@ def _get_apple_gpu_fallback() -> str:
 
 def get_cpu_temperature() -> float | None:
     """Read real CPU temperature via psutil sensors where supported by the OS, else None."""
-    if not hasattr(psutil, "sensors_temperatures"):
+    if psutil is None or not hasattr(psutil, "sensors_temperatures"):
         return None
     try:
         sensors = psutil.sensors_temperatures()
@@ -144,6 +225,91 @@ def get_cpu_temperature() -> float | None:
         vals = [e.current for e in entries if e.current is not None and 0 < e.current < 150]
         if vals:
             return round(sum(vals) / len(vals), 1)
+    return None
+
+
+def _get_ram_metrics() -> tuple[float, float | None, float | None]:
+    """Return (ram_total_gb, ram_used_gb, ram_percent) using psutil or OS stdlib fallback."""
+    if psutil is not None:
+        vm = psutil.virtual_memory()
+        return (
+            round(vm.total / (1024**3), 1),
+            round(vm.used / (1024**3), 1),
+            round(vm.percent, 1),
+        )
+
+    system = platform.system()
+    if system == "Linux":
+        try:
+            meminfo: dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        parts = v.strip().split()
+                        if parts and parts[0].isdigit():
+                            meminfo[k.strip()] = int(parts[0]) * 1024
+            total_b = meminfo.get("MemTotal", 0)
+            avail_b = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+            if total_b > 0:
+                used_b = max(0, total_b - avail_b)
+                return (
+                    round(total_b / (1024**3), 1),
+                    round(used_b / (1024**3), 1),
+                    round((used_b / total_b) * 100.0, 1),
+                )
+        except Exception:
+            pass
+    elif system == "Darwin":
+        try:
+            total_bytes = int(
+                subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+            )
+            return (round(total_bytes / (1024**3), 1), None, None)
+        except Exception:
+            pass
+    elif system == "Windows":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_b = stat.ullTotalPhys
+                used_b = max(0, total_b - stat.ullAvailPhys)
+                return (
+                    round(total_b / (1024**3), 1),
+                    round(used_b / (1024**3), 1),
+                    round(float(stat.dwMemoryLoad), 1),
+                )
+        except Exception:
+            pass
+
+    return (0.0, None, None)
+
+
+def _get_cpu_util() -> float | None:
+    """Return live CPU utilization percentage via psutil or POSIX loadavg fallback."""
+    if psutil is not None:
+        return round(psutil.cpu_percent(interval=None), 1)
+    if hasattr(os, "getloadavg"):
+        try:
+            load1 = os.getloadavg()[0]
+            cores = os.cpu_count() or 1
+            return min(100.0, round((load1 / cores) * 100.0, 1))
+        except Exception:
+            pass
     return None
 
 
@@ -219,18 +385,17 @@ def get_gpu_telemetry() -> dict:
 
 def collect_heartbeat_payload(machine_id: str, busy: bool) -> dict:
     """Collect host hardware metadata and live GPU/CPU telemetry for heartbeat."""
-    vm = psutil.virtual_memory()
+    ram_total_gb, ram_used_gb, ram_percent = _get_ram_metrics()
     gpu = get_gpu_telemetry()
-    cpu_pct = round(psutil.cpu_percent(interval=None), 1)
     return {
         "machine_id": machine_id,
         "agent_url": f"worker://{machine_id}",
         "os": f"{platform.system()} {platform.release()}",
         "cpu": get_cpu_name(),
-        "ram_total_gb": round(vm.total / (1024**3), 1),
-        "ram_used_gb": round(vm.used / (1024**3), 1),
-        "ram_percent": round(vm.percent, 1),
-        "cpu_util_pct": cpu_pct,
+        "ram_total_gb": ram_total_gb,
+        "ram_used_gb": ram_used_gb,
+        "ram_percent": ram_percent,
+        "cpu_util_pct": _get_cpu_util(),
         "cpu_temp_c": get_cpu_temperature(),
         "busy": busy,
         **gpu,
@@ -271,10 +436,6 @@ def execute_remote_code(code: str, timeout: int = DEFAULT_EXEC_TIMEOUT) -> tuple
     """
     Validate syntax with compile(..., 'exec') and run dispatched Python code
     inside an isolated temporary subprocess with a strict timeout.
-
-    Running in a dedicated subprocess keeps agent.py's globals/heartbeat loop
-    isolated, enforces a hard kill on infinite loops, captures stdout/stderr,
-    and preserves multiprocessing.Pool presets (e.g. max_cpu) on Windows/macOS.
     """
     if not code or not code.strip():
         return ("Failed", "No code provided to execute.")
@@ -348,19 +509,38 @@ def execute_remote_code(code: str, timeout: int = DEFAULT_EXEC_TIMEOUT) -> tuple
         return ("Failed", f"[Agent Execution Error] {type(exc).__name__}: {exc}")
 
 
+def _session_context():
+    """Return a requests.Session context manager when available, else a nullcontext."""
+    if requests is not None:
+        return requests.Session()
+    return contextlib.nullcontext(None)
+
+
 def post_json_safe(
-    session: requests.Session,
+    session,
     url: str,
     payload: dict,
     timeout: float = 15.0,
     retries: int = 1,
 ) -> dict | None:
-    """Send JSON POST safely with lightweight retry without crashing the heartbeat loop."""
+    """Send JSON POST via requests or urllib.request without crashing the heartbeat loop."""
     for attempt in range(retries + 1):
         try:
-            resp = session.post(url, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            return resp.json()
+            if session is not None:
+                resp = session.post(url, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                return resp.json()
+
+            body = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw else {}
         except Exception as exc:
             if attempt >= retries:
                 print(f"[warn] POST {url} failed: {exc}", flush=True)
@@ -391,7 +571,7 @@ def run_job_worker(
     result_url = f"{controller_url}/api/v1/job-result"
 
     try:
-        with requests.Session() as session:
+        with _session_context() as session:
             print(f"[job #{job_id}] Starting execution (timeout={exec_timeout}s)...", flush=True)
             post_json_safe(
                 session,
@@ -442,7 +622,7 @@ def run_job_worker(
             )
     except Exception as exc:
         print(f"[job #{job_id}] Unexpected worker error: {exc}", flush=True)
-        with requests.Session() as err_session:
+        with _session_context() as err_session:
             post_json_safe(
                 err_session,
                 result_url,
@@ -463,7 +643,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="GPU Fabric Prototype Worker Agent")
     parser.add_argument(
         "--controller-url",
-        default=os.getenv("CONTROLLER_URL", DEFAULT_CONTROLLER_URL),
+        default=os.getenv("CONTROLLER_URL") or DEFAULT_CONTROLLER_URL,
         help=f"Controller base URL (default: {DEFAULT_CONTROLLER_URL})",
     )
     parser.add_argument(
@@ -474,13 +654,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--heartbeat-interval",
         type=float,
-        default=float(os.getenv("HEARTBEAT_INTERVAL", str(DEFAULT_HEARTBEAT_INTERVAL))),
+        default=float(os.getenv("HEARTBEAT_INTERVAL") or str(DEFAULT_HEARTBEAT_INTERVAL)),
         help=f"Seconds between heartbeats (default: {DEFAULT_HEARTBEAT_INTERVAL})",
     )
     parser.add_argument(
         "--exec-timeout",
         type=int,
-        default=int(os.getenv("EXEC_TIMEOUT_SECONDS", str(DEFAULT_EXEC_TIMEOUT))),
+        default=int(os.getenv("EXEC_TIMEOUT_SECONDS") or str(DEFAULT_EXEC_TIMEOUT)),
         help=f"Max seconds per remote job (default: {DEFAULT_EXEC_TIMEOUT})",
     )
     return parser.parse_args()
@@ -493,42 +673,42 @@ def main() -> None:
     heartbeat_interval = max(1.0, args.heartbeat_interval)
     exec_timeout = max(1, args.exec_timeout)
 
-    # Prime psutil CPU measurement so subsequent non-blocking calls report real utilization.
-    psutil.cpu_percent(interval=None)
+    if psutil is not None:
+        psutil.cpu_percent(interval=None)
 
     heartbeat_url = f"{controller_url}/api/v1/heartbeat"
-    print(f"GPU Fabric Worker starting")
+    print("GPU Fabric Worker starting")
     print(f"  Machine ID         : {machine_id}")
     print(f"  Controller URL     : {heartbeat_url}")
     print(f"  Heartbeat Interval : {heartbeat_interval}s")
     print(f"  Exec Timeout       : {exec_timeout}s")
 
-    session = requests.Session()
     busy_event = threading.Event()
     job_thread: threading.Thread | None = None
 
-    try:
-        while True:
-            is_busy = busy_event.is_set() and job_thread is not None and job_thread.is_alive()
-            if busy_event.is_set() and not is_busy:
-                busy_event.clear()
+    with _session_context() as session:
+        try:
+            while True:
+                is_busy = busy_event.is_set() and job_thread is not None and job_thread.is_alive()
+                if busy_event.is_set() and not is_busy:
+                    busy_event.clear()
 
-            payload = collect_heartbeat_payload(machine_id, busy=is_busy)
-            resp_data = post_json_safe(session, heartbeat_url, payload, timeout=15.0, retries=0)
+                payload = collect_heartbeat_payload(machine_id, busy=is_busy)
+                resp_data = post_json_safe(session, heartbeat_url, payload, timeout=15.0, retries=0)
 
-            if resp_data and isinstance(resp_data.get("job"), dict) and not busy_event.is_set():
-                job = resp_data["job"]
-                busy_event.set()
-                job_thread = threading.Thread(
-                    target=run_job_worker,
-                    args=(controller_url, machine_id, job, exec_timeout, busy_event),
-                    daemon=True,
-                )
-                job_thread.start()
+                if resp_data and isinstance(resp_data.get("job"), dict) and not busy_event.is_set():
+                    job = resp_data["job"]
+                    busy_event.set()
+                    job_thread = threading.Thread(
+                        target=run_job_worker,
+                        args=(controller_url, machine_id, job, exec_timeout, busy_event),
+                        daemon=True,
+                    )
+                    job_thread.start()
 
-            time.sleep(heartbeat_interval)
-    except KeyboardInterrupt:
-        print("\nWorker shutting down cleanly.")
+                time.sleep(heartbeat_interval)
+        except KeyboardInterrupt:
+            print("\nWorker shutting down cleanly.")
 
 
 if __name__ == "__main__":
