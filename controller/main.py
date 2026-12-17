@@ -16,10 +16,43 @@ COMPLETED_JOBS: list[dict] = []
 JOB_COUNTER = 1
 MAX_COMPLETED_HISTORY = 50
 
+def _bootstrap_header(*calls: str) -> str:
+    """Return a clean self-bootstrapping helper block for default worker scripts."""
+    call_block = "\n".join(calls)
+    return f"""import importlib, importlib.util, shutil, subprocess, sys
+
+def _ensure_pkg(pkg, cuda_torch=False):
+    if importlib.util.find_spec(pkg) is not None:
+        return True
+    print(f"[setup] Installing missing package '{{pkg}}'...", flush=True)
+    try:
+        indexes = [None]
+        if cuda_torch and shutil.which("nvidia-smi"):
+            indexes = ["https://download.pytorch.org/whl/cu126", "https://download.pytorch.org/whl/cu124", None]
+        for idx in indexes:
+            cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", pkg]
+            if idx:
+                cmd.extend(["--index-url", idx])
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if res.returncode != 0 and "externally-managed-environment" in (res.stderr or "").lower():
+                res = subprocess.run([*cmd, "--break-system-packages"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if res.returncode == 0:
+                importlib.invalidate_caches()
+                print(f"[setup] Installed '{{pkg}}' successfully.", flush=True)
+                return True
+        print(f"[setup] Could not install '{{pkg}}'; continuing with fallback if available.", flush=True)
+    except Exception as exc:
+        print(f"[setup] Install warning for '{{pkg}}': {{exc}}", flush=True)
+    return False
+
+{call_block}
+"""
+
+
 PRESETS: dict[str, dict[str, str]] = {
     "gpu_telemetry": {
         "label": "GPU Snapshot",
-        "code": """import subprocess, platform, psutil
+        "code": _bootstrap_header('_ensure_pkg("psutil")') + """import subprocess, platform, psutil
 
 vm = psutil.virtual_memory()
 print(f"Host: {platform.node()} | OS: {platform.system()} {platform.release()}")
@@ -64,7 +97,7 @@ except Exception as e:
     },
     "max_gpu": {
         "label": "FP32 Matrix Stress",
-        "code": """import subprocess, time, platform
+        "code": _bootstrap_header('_ensure_pkg("torch", cuda_torch=True)') + """import subprocess, time, platform
 
 def _fmt_smi():
     out = subprocess.check_output(
@@ -136,7 +169,7 @@ except Exception as e:
     },
     "vram_burn": {
         "label": "VRAM Burn",
-        "code": """import subprocess, time, platform
+        "code": _bootstrap_header('_ensure_pkg("torch", cuda_torch=True)') + """import subprocess, time, platform
 
 def _fmt_smi():
     out = subprocess.check_output(
@@ -196,7 +229,7 @@ except Exception as e:
     },
     "max_cpu": {
         "label": "CPU Stress",
-        "code": """import multiprocessing as mp
+        "code": _bootstrap_header('_ensure_pkg("psutil")') + """import multiprocessing as mp
 import os, time, platform, psutil
 
 def burn_core(duration_sec: float) -> int:
@@ -224,6 +257,11 @@ if __name__ == "__main__":
 """,
     },
 }
+
+CUSTOM_STARTER_SCRIPT = _bootstrap_header('_ensure_pkg("psutil")') + """import platform, psutil
+
+print(f"Host: {platform.node()} | CPU: {psutil.cpu_percent(interval=0.5)}%")
+"""
 
 
 class HeartbeatPayload(BaseModel):
@@ -262,7 +300,7 @@ class JobResultPayload(BaseModel):
     status: str = "Completed"
 
 
-def compute_heartbeat_status(last_seen_iso: str) -> tuple[int, str, str]:
+def compute_heartbeat_status(last_seen_iso: str, busy: bool = False) -> tuple[int, str, str]:
     """Return (age_seconds, badge_text, state_key) from ISO last_seen timestamp."""
     try:
         seen_dt = datetime.fromisoformat(last_seen_iso)
@@ -272,16 +310,21 @@ def compute_heartbeat_status(last_seen_iso: str) -> tuple[int, str, str]:
     except Exception:
         return (9999, "Stale · unknown", "hb-stale")
 
-    if age <= 10:
+    live_limit = 60 if busy else 20
+    idle_limit = 120 if busy else 90
+    if age <= live_limit:
         return (age, f"Live · {age}s ago", "hb-online")
-    if age <= 45:
+    if age <= idle_limit:
         return (age, f"Idle · {age}s ago", "hb-idle")
     return (age, f"Stale · {age}s ago", "hb-stale")
 
 
 def enrich_provider(provider: dict) -> dict:
     """Return a copy of provider dict enriched with computed heartbeat age fields."""
-    age_s, label, css_cls = compute_heartbeat_status(provider.get("last_seen", ""))
+    age_s, label, css_cls = compute_heartbeat_status(
+        provider.get("last_seen", ""),
+        bool(provider.get("busy", False)),
+    )
     return {
         **provider,
         "heartbeat_age_sec": age_s,
@@ -687,13 +730,20 @@ def _browser_worker_js() -> str:
   let busy = false;
   let hbCount = 0;
 
-  async function sendJson(url, payload) {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    return res.ok ? await res.json() : null;
+  async function sendJson(url, payload, timeoutMs = 30000) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller ? controller.signal : undefined,
+      });
+      return res.ok ? await res.json() : null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   function start(callbacks = {}) {
@@ -736,7 +786,7 @@ def _browser_worker_js() -> str:
               code: job.code || "",
               status: "Completed",
               output,
-            });
+            }, 60000);
             callbacks.onJobLog?.(`Completed job #${job.job_id}`, output);
           } catch (err) {
             await sendJson("/api/v1/job-result", {
@@ -745,7 +795,7 @@ def _browser_worker_js() -> str:
               code: job.code || "",
               status: "Failed",
               output: `[Browser Worker Error] ${err}`,
-            });
+            }, 60000);
             callbacks.onJobLog?.(`Failed job #${job.job_id}: ${err}`);
           } finally {
             busy = false;
@@ -1059,7 +1109,7 @@ def dashboard():
         "active_jobs": list(ACTIVE_JOBS.values()),
         "completed_jobs": COMPLETED_JOBS[:15],
     })};
-    const CUSTOM_STARTER = "import platform, psutil\\n\\nprint(f'Host: {{platform.node()}} | CPU: {{psutil.cpu_percent(interval=0.5)}}%')\\n";
+    const CUSTOM_STARTER = {json_code_literal(CUSTOM_STARTER_SCRIPT)};
 
     function esc(s) {{
       return String(s ?? "").replace(/[&<>"']/g, c => ({{
@@ -1097,7 +1147,9 @@ def dashboard():
         }};
       }}
       const age = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
-      if (age <= 10) {{
+      const liveLimit = isBusy ? 60 : 20;
+      const idleLimit = isBusy ? 120 : 90;
+      if (age <= liveLimit) {{
         return {{
           age,
           state: "live",
@@ -1105,7 +1157,7 @@ def dashboard():
           cls: "bg-[#76B900]/10 text-[#3F6212] border border-[#76B900]/30",
         }};
       }}
-      if (age <= 45) {{
+      if (age <= idleLimit) {{
         return {{
           age,
           state: "idle",

@@ -15,7 +15,7 @@ Quick Setup for Friends (Windows / macOS / Linux):
   Optional overrides (CLI flags or environment variables):
     --machine-id alice-rtx4090            (or env MACHINE_ID=alice-rtx4090)
     --controller-url https://...          (or env CONTROLLER_URL=https://...)
-    --exec-timeout 45                     (or env EXEC_TIMEOUT_SECONDS=45)
+    --exec-timeout 300                    (or env JOB_TIMEOUT=300 / EXEC_TIMEOUT_SECONDS=300)
     --heartbeat-interval 3                (or env HEARTBEAT_INTERVAL=3)
 """
 
@@ -107,7 +107,9 @@ except Exception as exc:
 
 DEFAULT_CONTROLLER_URL = "https://gpu-frabic-proto.onrender.com"
 DEFAULT_HEARTBEAT_INTERVAL = 3.0
-DEFAULT_EXEC_TIMEOUT = 45
+DEFAULT_EXEC_TIMEOUT = 300
+DEFAULT_HTTP_TIMEOUT = 30.0
+DEFAULT_RESULT_TIMEOUT = 60.0
 MAX_OUTPUT_CHARS = 32_000
 
 _CACHED_CPU_NAME: str | None = None
@@ -520,7 +522,7 @@ def post_json_safe(
     session,
     url: str,
     payload: dict,
-    timeout: float = 15.0,
+    timeout: float = DEFAULT_HTTP_TIMEOUT,
     retries: int = 1,
 ) -> dict | None:
     """Send JSON POST via requests or urllib.request without crashing the heartbeat loop."""
@@ -582,7 +584,8 @@ def run_job_worker(
                     "status": "Running",
                     "progress_note": f"Executing on {machine_id} (timeout {exec_timeout}s)...",
                 },
-                retries=1,
+                timeout=DEFAULT_HTTP_TIMEOUT,
+                retries=2,
             )
 
             status, output = execute_remote_code(code, timeout=exec_timeout)
@@ -606,7 +609,8 @@ def run_job_worker(
                     "status": status,
                     "progress_note": note,
                 },
-                retries=1,
+                timeout=DEFAULT_HTTP_TIMEOUT,
+                retries=2,
             )
             post_json_safe(
                 session,
@@ -618,7 +622,8 @@ def run_job_worker(
                     "status": status,
                     "output": output,
                 },
-                retries=2,
+                timeout=DEFAULT_RESULT_TIMEOUT,
+                retries=3,
             )
     except Exception as exc:
         print(f"[job #{job_id}] Unexpected worker error: {exc}", flush=True)
@@ -633,7 +638,8 @@ def run_job_worker(
                     "status": "Failed",
                     "output": f"[Worker Error] {type(exc).__name__}: {exc}",
                 },
-                retries=1,
+                timeout=DEFAULT_RESULT_TIMEOUT,
+                retries=2,
             )
     finally:
         busy_event.clear()
@@ -660,8 +666,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--exec-timeout",
         type=int,
-        default=int(os.getenv("EXEC_TIMEOUT_SECONDS") or str(DEFAULT_EXEC_TIMEOUT)),
-        help=f"Max seconds per remote job (default: {DEFAULT_EXEC_TIMEOUT})",
+        default=int(
+            os.getenv("JOB_TIMEOUT")
+            or os.getenv("EXEC_TIMEOUT_SECONDS")
+            or str(DEFAULT_EXEC_TIMEOUT)
+        ),
+        help=f"Max seconds per remote job (default: {DEFAULT_EXEC_TIMEOUT}; env: JOB_TIMEOUT)",
     )
     return parser.parse_args()
 
@@ -694,7 +704,13 @@ def main() -> None:
                     busy_event.clear()
 
                 payload = collect_heartbeat_payload(machine_id, busy=is_busy)
-                resp_data = post_json_safe(session, heartbeat_url, payload, timeout=15.0, retries=0)
+                resp_data = post_json_safe(
+                    session,
+                    heartbeat_url,
+                    payload,
+                    timeout=DEFAULT_HTTP_TIMEOUT,
+                    retries=0,
+                )
 
                 if resp_data and isinstance(resp_data.get("job"), dict) and not busy_event.is_set():
                     job = resp_data["job"]
